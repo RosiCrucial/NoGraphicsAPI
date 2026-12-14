@@ -272,13 +272,8 @@ struct SceneFonts
                 fprintf(stderr, "Glyph %u at %d px needs %dx%d, frame uploads %u bytes.\n", glyph_index, size, w, h, frame.bytes);
                 return nullptr;
             }
-            if (shelf_x + w > extent)
-            {
-                shelf_x = 0;
-                shelf_y += shelf_height;
-                shelf_height = 0;
-            }
-            if (active_page < 0 || shelf_y + h > extent)
+            const foil_input::Shelf shelf = foil_input::shelf(shelf_x, shelf_y, shelf_height, w, h, extent);
+            if (active_page < 0 || shelf.advance)
             {
                 if (active_page + 1 == max_pages)
                 {
@@ -287,8 +282,9 @@ struct SceneFonts
                 }
                 if (++active_page == a.count && !allocate_page(a, frame, extent))
                     return nullptr;
-                shelf_x = shelf_y = shelf_height = 0;
             }
+            shelf_x = int(shelf.x);
+            shelf_y = int(shelf.y);
             g.page = active_page;
             g.x = shelf_x + 1;
             g.y = shelf_y + 1;
@@ -299,7 +295,7 @@ struct SceneFonts
             for (int y = 0; y < g.h; ++y)
                 memcpy(patch + size_t(y + 1) * w + 1, slot->bitmap.buffer + y * slot->bitmap.pitch, size_t(g.w));
             shelf_x += w;
-            shelf_height = std::max(shelf_height, h);
+            shelf_height = int(shelf.height);
         }
         return &cached.emplace(key, g).first->second;
     }
@@ -599,8 +595,8 @@ struct ScenePainter
 #endif
         // Reuse large material masks while scrubbing the type size. Advances still scale continuously.
         const float target = item.size * density;
-        const float mask = item.surface_ink && target > 96 ? ceilf(target / 64) * 64 : roundf(target);
-        const int pixels = int(fminf(448.f, fmaxf(1.f, mask)));
+        const float mask = item.surface_ink ? float(foil_input::mask(target)) : target;
+        const int pixels = int(fminf(448.f, fmaxf(1.f, roundf(mask))));
         const float scale = item.size / float(pixels);
         struct Placed
         {
@@ -1151,15 +1147,15 @@ struct ScenePainter
             }
             else if (i.maximum && (i.style == "base" || i.style=="component-slider"))
             {
-                float frac = float(std::atoi(i.value.c_str())) / float(i.maximum);
-                float thumb = i.x + i.w * (i.rtl ? 1.f-frac : frac), mid = i.y + i.h*.5f;
+                const float thumb = float(foil_input::thumb(SDL_atoi(i.value.c_str()), i.x, i.x + i.w, i.rtl, i.maximum)), mid = i.y + i.h*.5f;
+                const float filled = i.rtl ? i.x + i.w - thumb : thumb - i.x;
                 if (i.style=="component-slider") {
                     box(list,i.x,mid-3,i.w,6,0xd4d4d4,3);
-                    box(list,i.rtl ? thumb : i.x,mid-3,i.w*frac,6,0x171717,3);
+                    box(list,i.rtl ? thumb : i.x,mid-3,filled,6,0x171717,3);
                     box(list,thumb-8,mid-8,16,16,0xffffff,8,1,0x737373);
                 } else {
                 box(list,i.x,mid-1,i.w,2,0xd4d4d4,0);
-                box(list,i.rtl ? thumb : i.x,mid-1,i.w*frac,2,0x171717,0);
+                box(list,i.rtl ? thumb : i.x,mid-1,filled,2,0x171717,0);
                 box(list,thumb-7,mid-7,14,14,0xffffff,0,1,0x171717);
                 }
             }
@@ -1167,8 +1163,7 @@ struct ScenePainter
             {
                 const float radius = i.thumb_radius();
                 const float left = i.x + radius, right = i.x + i.w - radius, y = i.y + i.h / 2;
-                const float fraction = float(std::atoi(i.value.c_str())) / float(i.maximum);
-                const float thumb = left + (right - left) * (i.rtl ? 1.f - fraction : fraction);
+                const float thumb = float(foil_input::thumb(SDL_atoi(i.value.c_str()), left, right, i.rtl, i.maximum));
                 const uint32 ink = i.enabled && i.ink >= 0 ? uint32(i.ink) : 0x828882;
                 const float thickness = std::min(3.f, radius);
                 box(list, left, y - thickness / 2, right - left, thickness, 0xb2b9b2, thickness / 2);

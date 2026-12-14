@@ -1002,11 +1002,15 @@ namespace goo_scene {
             auto it = input_stops.find(i.id);
             if (it == input_stops.end() || it->second.empty())
                 return;
-            auto nearest = std::min_element(it->second.begin(), it->second.end(), [&](const auto& a, const auto& b) {
-                return std::abs(a.second - x) < std::abs(b.second - x);
-            });
-            if (i.shaped_text) caret_affinity=nearest->second;
-            caret = std::min(i.value.size(), nearest->first);
+            // Both HarfBuzz and ordinary runs emit stops in visual order.
+            size_t lo = 0, hi = it->second.size() - 1;
+            while (lo < hi) {
+                const size_t mid = (lo + hi) / 2;
+                if (foil_input::before(x, it->second[mid].second, it->second[mid+1].second)) hi = mid;
+                else lo = mid + 1;
+            }
+            if (i.shaped_text) caret_affinity = it->second[lo].second;
+            caret = SDL_min(i.value.size(), it->second[lo].first);
             if (!extend)
                 anchor = caret;
         }
@@ -1043,7 +1047,7 @@ namespace goo_scene {
             }
             const float px = x - drag_left;
             auto stop = std::lower_bound(line.stops.begin(),line.stops.end(),px);
-            if (stop == line.stops.end() || (stop != line.stops.begin() && px - stop[-1] < *stop - px)) --stop;
+            if (stop == line.stops.end() || (stop != line.stops.begin() && foil_input::before(px, stop[-1], *stop))) --stop;
             const float a = line.stops[line.anchor], b = *stop;
             const Rect bounds{drag_left + std::min(a,b),drag_top + line.top,std::abs(a-b),line.height};
             redraw |= bounds.x != preview->bounds.x || bounds.w != preview->bounds.w;
@@ -1627,21 +1631,15 @@ namespace goo_scene {
                 }
                 else if (i && i->maximum)
                 {
-                    int value = std::atoi(i->value.c_str());
-                    switch (key)
-                    {
-                    case SDLK_HOME: value = 0; break;
-                    case SDLK_END: value = i->maximum; break;
-                    case SDLK_UP: ++value; break;
-                    case SDLK_DOWN: --value; break;
-                    case SDLK_RIGHT: value += i->rtl ? -1 : 1; break;
-                    case SDLK_LEFT: value += i->rtl ? 1 : -1; break;
-                    case SDLK_PAGEUP: value += std::max(1, i->maximum / 10); break;
-                    case SDLK_PAGEDOWN: value -= std::max(1, i->maximum / 10); break;
-                    case SDLK_BACKSPACE: case SDLK_DELETE: return set_input(*i, "");
-                    default: return true;
-                    }
-                    return set_input(*i, std::to_string(std::clamp(value, 0, i->maximum)));
+                    if (key == SDLK_BACKSPACE || key == SDLK_DELETE) return set_input(*i, "");
+                    constexpr SDL_Keycode keys[] = {SDLK_LEFT, SDLK_RIGHT, SDLK_UP, SDLK_DOWN, SDLK_PAGEUP, SDLK_PAGEDOWN, SDLK_HOME, SDLK_END};
+                    for (int k = 0; k < int(SDL_arraysize(keys)); ++k)
+                        if (key == keys[k]) {
+                            char value[16];
+                            SDL_snprintf(value, sizeof(value), "%d", int(foil_input::adjust(k, SDL_atoi(i->value.c_str()), i->rtl, i->maximum)));
+                            return set_input(*i, value);
+                        }
+                    return true;
                 }
                 else if ((key == SDLK_UP || key == SDLK_DOWN) && i && i->kind == "member")
                     return tab(key == SDLK_UP, true);

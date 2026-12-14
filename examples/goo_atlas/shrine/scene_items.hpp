@@ -1,6 +1,7 @@
 #pragma once
 #include <SDL3/SDL.h>
 #include "input_mask.hpp"
+#include "foil_input.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -33,7 +34,7 @@ namespace goo_scene {
     struct Rect
     {
         float x, y, w, h;
-        bool contains(float px, float py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+        bool contains(float px, float py) const { return foil_input::inside(px, py, x, y, w, h); }
         Rect intersect(Rect b) const
         {
             float left = std::max(x, b.x), top = std::max(y, b.y);
@@ -125,12 +126,11 @@ namespace goo_scene {
         int input_fraction = -1, otp_cells = 0;
         bool notify_tab_focus = false;
         bool dirty = false, live = false, expanded = false, modal = false, keys = false, tab_entry = true;
-        float thumb_radius() const { return std::min({7.f, w * .25f, h * .35f}); }
+        float thumb_radius() const { return float(foil_input::thumbInset(w, h, style == "base" || style == "component-slider")); }
         int slider_position(float x_pos) const
         {
-            float r = (style == "base" || style=="component-slider") ? 0.f : thumb_radius(), travel = w - 2 * r;
-            float t = travel > 0 ? std::clamp((x_pos - x - r) / travel, 0.f, 1.f) : 0.f;
-            return int(std::lround((rtl ? 1.f - t : t) * maximum));
+            const float r = thumb_radius();
+            return int(foil_input::track(x_pos, x + r, x + w - r, rtl, maximum));
         }
         std::vector<Line> lines;
         SceneOutline* outline = nullptr;
@@ -144,16 +144,11 @@ namespace goo_scene {
         }
         bool hit_bounds(float px, float py) const
         {
-            if (px < x || py < y || px >= x + w || py >= y + h) return false;
+            if (!foil_input::inside(px, py, x, y, w, h)) return false;
             if (kind != "arc") return true;
             const float dx = px - x - w * .5f, dy = py - y - h * .5f;
-            const float outer = std::min(w, h) * .5f;
-            const float inner = std::max(0.f, outer - border);
-            const float r2 = dx * dx + dy * dy;
-            if (r2 > outer * outer || r2 < inner * inner) return false;
-            float turn = std::atan2(dx, -dy) / 6.28318530718f;
-            if (turn < 0.f) turn += 1.f;
-            return turn >= arc_start && turn < arc_end;
+            const double turn = SDL_atan2(dx, -dy) / 6.283185307179586;
+            return foil_input::arc(dx, dy, SDL_min(w, h) * .5, border, turn < 0 ? turn + 1 : turn, arc_start, arc_end);
         }
 
         bool focusable() const

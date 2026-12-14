@@ -45,7 +45,7 @@ struct DocumentLayout {
         if (right<=begin) return begin;
         int left=right-1;
         while (left>begin && ((unsigned char)text[left]&0xc0)==0x80) --left;
-        return x < (prefix[left]+prefix[right])*.5f ? left : right;
+        return foil_input::before(x, prefix[left], prefix[right]) ? left : right;
     }
     void scroll(int lines) {
         int limit = count > visible ? count-visible : 0;
