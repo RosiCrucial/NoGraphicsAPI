@@ -73,7 +73,7 @@ Vertex vertexMain(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
     Quad q = displayedQuad(id);
     float2 corner = corners[vertex];
 #endif
-    float pad = (q.textured == atlasGlyph || q.textured == atlasShimmerGlyph || q.textured == atlasImage || q.textured == atlasPath) ? 0.0 : 1.0;
+    float pad = (q.textured == atlasGlyph || q.textured == atlasShimmerGlyph || q.textured == atlasSurfaceGlyph || q.textured == atlasImage || q.textured == atlasPath) ? 0.0 : 1.0;
     if (q.textured == atlasShadow) pad = 3.0 * q.uv.x + 1.0;
     Vertex o;
     o.pixel = lerp(q.bounds.xy-pad, q.bounds.zw+pad, corner);
@@ -221,6 +221,18 @@ float pathCoverage(Quad q, float2 samplePoint, float2 pixelsPerUnit) {
 }
 #endif
 
+#include "surface.slang"
+
+float glyphMask(uint page, float2 uv, bool filtered) {
+#if defined(PETAFAB_WEBGPU) || defined(PETAFAB_WEBGL)
+    return glyphPages.SampleLevel(glyphSampler, float3(uv, float(page)), 0).r;
+#else
+    Texture2D<float4> tex = gpu_texture<Texture2D<float4>>(gpu_nonuniform_index(page));
+    if (filtered) return tex.SampleLevel(gpu_sampler(1), uv, 0).r;
+    return tex.SampleLevel(gpu_sampler(0), uv, 0).r;
+#endif
+}
+
 [shader("fragment")]
 float4 fragmentMain(Vertex i) : SV_Target0 {
     float2 pixelStep = fwidth(i.pixel);
@@ -232,13 +244,27 @@ float4 fragmentMain(Vertex i) : SV_Target0 {
 #if !defined(PETAFAB_WEBGPU) && !defined(PETAFAB_WEBGL)
     if (q.textured == atlasPath) return q.fill * pathCoverage(q, i.uv, q.radius / pixelStep);
 #endif
-    if (q.textured == atlasGlyph || q.textured == atlasShimmerGlyph) {
-#if defined(PETAFAB_WEBGPU) || defined(PETAFAB_WEBGL)
-        float coverage = glyphPages.SampleLevel(glyphSampler, float3(i.uv, float(q.page)), 0).r;
-#else
-        Texture2D<float4> tex = gpu_texture<Texture2D<float4>>(gpu_nonuniform_index(q.page));
-        float coverage = tex.SampleLevel(gpu_sampler(0), i.uv, 0).r;
-#endif
+    if (q.textured == atlasSurfaceBox) {
+        float d = roundedDistance(q,i.pixel);
+        float aa = max(EDGE_WIDTH(roundedDistance,d),.001);
+        float cover = saturate(.5-d/aa);
+        float2 slope = float2(roundedDistance(q,i.pixel+float2(1,0))-d,roundedDistance(q,i.pixel+float2(0,1))-d);
+        float2 bevel = slope * smoothstep(-max(q.uv.y*.10,2),0,d);
+        float3 lit = surfaceShade(q,i.pixel,pixelStep,bevel);
+        float3 paint = lerp(lit,q.stroke.rgb,saturate(.5+(d+q.border)/aa));
+        return float4(paint*cover,cover);
+    }
+    if (q.textured == atlasGlyph || q.textured == atlasSurfaceGlyph || q.textured == atlasShimmerGlyph) {
+        if (q.textured == atlasSurfaceGlyph) {
+            float coverage = glyphMask(q.page,i.uv,true);
+            if (coverage == 0) return float4(0,0,0,0);
+            float2 duv = (q.uv.zw-q.uv.xy)*pixelStep/max(q.bounds.zw-q.bounds.xy,.001);
+            float2 x = float2(duv.x,0), y = float2(0,duv.y);
+            float2 edge = float2(glyphMask(q.page,i.uv-x,true)-glyphMask(q.page,i.uv+x,true),
+                                 glyphMask(q.page,i.uv-y,true)-glyphMask(q.page,i.uv+y,true));
+            return float4(surfaceShade(q,i.pixel,pixelStep,edge*.6)*coverage,coverage);
+        }
+        float coverage = glyphMask(q.page,i.uv,false);
         float4 base = q.fill * coverage;
         if (q.textured == atlasShimmerGlyph) {
             // GPUI overlays twelve nested clips of the same glyph mask.

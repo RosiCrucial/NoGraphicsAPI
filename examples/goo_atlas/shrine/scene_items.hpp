@@ -73,7 +73,7 @@ namespace goo_scene {
     struct Item
     {
         std::string accessible_name;
-        std::string id, kind, font, value, placeholder, label, pane, group, interaction, style, dismiss_through, focus_for;
+        std::string id, kind, font, value, placeholder, label, pane, group, interaction, style, dismiss_through, focus_for, surface_map;
         std::optional<Rect> clip;
         std::shared_ptr<const SelectionLine> selection_line;
         float x, y, w, h, size, radius, border, spacing;
@@ -92,6 +92,9 @@ namespace goo_scene {
         float band_edges[4] = {0, 0, 1, 1};
         float band_end_opacity = 1;
         float arc_start = 0, arc_end = 1, image_turns = 0;
+        float model_pitch = 0, model_scale = 1, model_film = 0;
+        float surface_scale = 256, light_angle = 0, light_period_ms = 0;
+        bool surface_ink = false;
         bool action, enabled, sensitive = false;
         bool context_menu = false, dismiss_on_blur = false;
         bool observe_hover = false, pick_under_pointer = false, text_selection = false, latest_drag = false, edge_motion_on_tick = false;
@@ -240,6 +243,12 @@ namespace goo_scene {
             !number(obj, "fillOpacity", i.fill_opacity, 1) || i.fill_opacity < 0 || i.fill_opacity > 1 ||
             !color(obj, "fill", i.fill, -1) || !color(obj, "stroke", i.stroke, -1) || !color(obj, "ink", i.ink, 0x273128) || !color(obj, "focusStroke", i.focus_stroke, 0x638052))
             return false;
+        if (obj.contains("surfaceMap")) {
+            if (!string(obj,"surfaceMap",i.surface_map) || !number(obj,"surfaceScale",i.surface_scale,256) || i.surface_scale < 1 ||
+                !number(obj,"lightAngle",i.light_angle,0) || !number(obj,"lightPeriodMs",i.light_period_ms,0) || i.light_period_ms < 0 ||
+                (obj.contains("surfaceInk") && !obj["surfaceInk"].is_boolean())) return false;
+            i.surface_ink = obj.value("surfaceInk",false);
+        }
         if (obj.contains("shadowSigma") && (!number(obj,"shadowSigma",i.shadow_sigma,0) ||
             i.shadow_sigma<=0 || i.shadow_sigma>64)) return false;
         if (obj.contains("pressedFill") && !color(obj, "pressedFill", i.pressed_fill, -1))
@@ -258,6 +267,9 @@ namespace goo_scene {
             i.shimmer_once = spec.value("once", false);
         }
         if (i.kind == "image" && !number(obj, "rotateTurns", i.image_turns, 0)) return false;
+        if (i.kind == "image" && obj.contains("modelScale") &&
+            (!number(obj, "modelScale", i.model_scale, 1) || i.model_scale <= 0 || i.model_scale > 8 ||
+             !number(obj, "modelPitch", i.model_pitch, 0) || !number(obj, "modelFilm", i.model_film, 0))) return false;
         if (i.kind == "image" && obj.contains("spin")) {
             const auto& spin = obj["spin"];
             if (!spin.is_object() || !spin.contains("curve") || !spin.contains("periodMs") ||

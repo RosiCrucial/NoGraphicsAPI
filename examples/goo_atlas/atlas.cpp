@@ -58,10 +58,11 @@ namespace {
         int size = 0, cells = 0;
         uint64 last_use = 0;
     };
-    constexpr int max_scene_images = 16;
+    constexpr int max_scene_images = 40;
     struct SceneImage
     {
         char key[65]{};
+        bool material = false;
         PlacedTexture texture{};
         GpuHeap staging{};
     };
@@ -262,7 +263,7 @@ namespace {
             const bool outlines = scene && renderer && !SDL_strcmp(renderer, "slug");
             heap = create_gpu_heap(device, count * upload_bytes_per_slot + (outlines ? PathStore::storage : 0));
             if (!heap.owner) return false;
-            textures = create_texture_heap(device, 16 * 1024 * 1024);
+            textures = create_texture_heap(device, (scene ? 32 : 16) * 1024 * 1024);
             if (!textures.owner) return false;
             const int capacity = max_pages + (scene ? max_scene_images : 0);
             descriptors = create_texture_descriptor_heap(device, capacity);

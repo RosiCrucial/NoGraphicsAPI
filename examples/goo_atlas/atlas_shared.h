@@ -20,6 +20,10 @@ static const uint32 atlasShadow = 10;
 // Local coordinates in uv, band transform in stroke, first horizontal band in page.
 static const uint32 atlasPath = 11;
 
+// Material origin, logical repeat and light angle in fill. Box UV or glyph stroke holds size, map index and press state.
+static const uint32 atlasSurfaceBox = 12;
+static const uint32 atlasSurfaceGlyph = 13;
+
 struct Quad
 {
     float4 bounds;

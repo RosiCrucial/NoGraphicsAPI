@@ -265,7 +265,7 @@ struct SceneFonts
         g.h = int(slot->bitmap.rows);
         if (g.w && g.h)
         {
-            constexpr int extent = 256;
+            constexpr int extent = 512;
             int w = g.w + 2, h = g.h + 2;
             if (w > extent || h > extent)
             {
@@ -393,25 +393,26 @@ struct EmbeddedColumn
 
 // Local, immutable image resources. The upload has its own heap because a document
 // illustration can exceed a frame's staging slot. Both heaps outlive in-flight draws.
-static int image_page(Atlas& atlas, Recording& frame, const std::string& key)
+static int image_page(Atlas& atlas, Recording& frame, const std::string& key, bool material = false)
 {
-    const char* directory = SDL_getenv("PETAFAB_IMAGE_DIR");
+    const char* directory = SDL_getenv(material ? "PETAFAB_MATERIAL_DIR" : "PETAFAB_IMAGE_DIR");
     if (key.empty() || key.size() > 64 ||
         key.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != key.npos)
         return -1;
     for (int i = 0; i < atlas.image_count; ++i)
-        if (key == atlas.images[i].key)
+        if (material == atlas.images[i].material && key == atlas.images[i].key)
             return atlas.images[i].texture.texture ? max_pages + i : -1;
     if (atlas.image_count >= max_scene_images) return -1;
 
     const int index = atlas.image_count++;
     auto& image = atlas.images[index];
+    image.material = material;
     SDL_strlcpy(image.key, key.c_str(), sizeof(image.key));
     auto open_image = [&](const std::string& root) {
         return SDL_IOFromFile((root + "/" + key + ".rgba").c_str(), "rb");
     };
     SDL_IOStream* file = directory ? open_image(directory) : nullptr;
-    if (!file)
+    if (!file && !material)
     {
         if (const char* bundled = SDL_getenv("PETAFAB_BUNDLED_IMAGE_DIR"))
             file = open_image(bundled);
@@ -421,7 +422,7 @@ static int image_page(Atlas& atlas, Recording& frame, const std::string& key)
     if (!file) return -1;
     Uint32 w = 0, h = 0;
     const bool header = SDL_ReadU32LE(file, &w) && SDL_ReadU32LE(file, &h);
-    if (!header || !w || !h || w > 2048 || h > 2048 || w * h > 1024 * 1024 ||
+    if (!header || (material && (w != 768 || h != 1024)) || !w || !h || w > 2048 || h > 2048 || w * h > 1024 * 1024 ||
         SDL_GetIOSize(file) != Sint64(8 + w * h * 4))
     {
         SDL_CloseIO(file);
@@ -433,18 +434,23 @@ static int image_page(Atlas& atlas, Recording& frame, const std::string& key)
     SDL_CloseIO(file);
     if (!loaded) return -1;
     image.texture = atlas.allocator.allocate({ .extent = { .x = w, .y = h, .z = 1 },
-        .format = canvas_format == Format::bgra8_unorm ? Format::rgba8_unorm : Format::rgba8_srgb, .usage = TextureUsage::sampled | TextureUsage::transfer_destination });
+        .format = material || canvas_format == Format::bgra8_unorm ? Format::rgba8_unorm : Format::rgba8_srgb, .usage = TextureUsage::sampled | TextureUsage::transfer_destination });
     if (!image.texture.texture) return -1;
     initialize_texture(frame.commands, image.texture.texture);
     copy_memory_to_texture(frame.commands, gpu_range(image.staging), image.texture.texture,
         { .extent = { .x = w, .y = h, .z = 1 } });
     barrier(frame.commands, Stage::transfer, Access::transfer_write, Stage::fragment, Access::shader_read);
     write_texture_descriptor(atlas.descriptors, max_pages + index, image.texture.texture, TextureDescriptorType::sampled);
+    if (material && SDL_getenv("PETAFAB_PATH_TRACE")) SDL_Log("Surface %s uploaded: %u bytes", key.c_str(), bytes);
     return max_pages + index;
 }
 
+#include "scene_model.hpp"
 struct ScenePainter
 {
+    SceneModels& models;
+    TimelineSemaphore* timeline;
+    uint64 serial;
     goo_scene::View& scene;
     SceneFonts& fonts;
     ShapedLines& shaped_lines;
@@ -459,6 +465,9 @@ struct ScenePainter
     {
         Scissor clip;
         size_t first, count;
+        const goo_scene::Item* model = nullptr;
+        const ModelGeometry* geometry = nullptr;
+        float turns = 0;
     };
     std::vector<Run> runs;
     Uint64 sample_ns = SDL_GetTicksNS();
@@ -588,7 +597,10 @@ struct ScenePainter
         if (item.shaped_text && !item.masked)
             return bidi_line(item,text,face,x,base,width,editing,left_inset,right_inset,plain,ink_override);
 #endif
-        const int pixels = std::max(1, int(std::round(item.size * density)));
+        // Reuse large material masks while scrubbing the type size. Advances still scale continuously.
+        const float target = item.size * density;
+        const float mask = item.surface_ink && target > 96 ? ceilf(target / 64) * 64 : roundf(target);
+        const int pixels = int(fminf(448.f, fmaxf(1.f, mask)));
         const float scale = item.size / float(pixels);
         struct Placed
         {
@@ -649,7 +661,7 @@ struct ScenePainter
                 stops.emplace_back(placed.byte, cursor);
                 float end = cursor + placed.advance * ratio;
                 if (editing && placed.byte >= std::min(scene.caret, scene.anchor) && placed.byte < std::max(scene.caret, scene.anchor))
-                    clipped_rect(cursor, base - item.size, end, item.size * 1.18f, 0xc5d9ec);
+                    clipped_rect(cursor, base - item.size, end, item.size * 1.18f, item.surface_ink ? 0x263ea5 : 0xc5d9ec);
                 cursor = end;
             }
             stops.emplace_back(text.size(), cursor);
@@ -716,7 +728,7 @@ struct ScenePainter
                     cursor = position;
                     break;
                 }
-            clipped_rect(cursor, base - item.size, cursor + 1, item.size * 1.18f, 0x344734);
+            clipped_rect(cursor, base - item.size, cursor + 1, item.size * 1.18f, item.surface_ink ? 0xe8ecff : 0x344734);
             SDL_Rect rect{ int(cursor), int(base - item.size), 1, std::max(1, int(std::ceil(item.size * 1.18f))) };
             SDL_SetTextInputArea(window, &rect, 0);
         }
@@ -988,6 +1000,17 @@ struct ScenePainter
                 continue;
             const auto rect = scissor(i.kind == "wrapping-fields" || i.multiline() ? visible : clip);
             if (!rect.width || !rect.height) continue;
+            if (i.kind == "image" && i.style == "model")
+            {
+                const ModelGeometry* mesh = models.resolve(atlas.device, i.value.c_str(), serial, timeline);
+                if (mesh)
+                {
+                    const Scissor bounds = scissor(visible);
+                    if (bounds.width && bounds.height)
+                        runs.push_back({bounds, 0, 0, &i, mesh, image_rotation(i)});
+                    continue;
+                }
+            }
             const auto first = list.items.size();
             bool focus = !scene.focus.empty() && i.id == scene.focus;
             if (i.kind == "wrapping-fields" && !column.draw(i, window, fonts, atlas, frame, list)) return false;
@@ -1062,7 +1085,7 @@ struct ScenePainter
                 if (page >= 0)
                 {
                     float4 rotation{};
-                    const float turns = image_rotation(i);
+                    const float turns = i.style == "model" ? 0.f : image_rotation(i);
                     if (turns != 0 || i.spin != goo_scene::Item::Spin::none)
                     {
                         const float a = 6.28318530718f * turns;
@@ -1179,11 +1202,38 @@ struct ScenePainter
                 for (const auto& l : i.lines)
                     if (!prepared_line(i, l, selecting_text || i.outline))
                         return false;
+            if (!i.surface_map.empty()) {
+                const int page = i.surface_map == "prism" ? 0 : image_page(atlas, frame, i.surface_map, true);
+                if (page >= 0) {
+                    float angle = i.light_angle * .01745329252f;
+                    if (i.light_period_ms > 0) {
+                        local_animation = true;
+                        const Uint64 period = Uint64(fminf(600000.f,fmaxf(i.light_period_ms,1.f))*SDL_NS_PER_MS);
+                        angle += 6.28318530718f*float((sample_ns-scene.motion_epoch_ns)%period)/float(period);
+                    }
+                    const float4 pose{i.x,i.y,i.surface_scale,angle};
+                    const float index = canvas_format == Format::bgra8_unorm ? float(page) : -fmaxf(.5f,float(page));
+                    const float4 info{i.w,i.h,index,i.surface_ink ? 0.f : i.id == scene.pressed ? -1.f : i.id == scene.hover ? 1.f : 0.f};
+                    // Decorate coverage after layout. Selection rectangles, carets and ordinary labels are untouched.
+                    for (size_t j = first; j < list.items.size(); ++j) {
+                        Quad& q = list.items[j];
+                        if (i.surface_ink && q.textured == atlasGlyph) {
+                            q.textured = atlasSurfaceGlyph;
+                            q.fill = pose;
+                            q.stroke = info;
+                        } else if (!i.surface_ink && j == first && fill >= 0 && !q.textured) {
+                            q.textured = atlasSurfaceBox;
+                            q.fill = pose;
+                            q.uv = info;
+                        }
+                    }
+                }
+            }
             if (list.items.size() > 8192)
                 return false;
             const auto count = list.items.size() - first;
             if (!count) continue;
-            if (!runs.empty() && runs.back().clip.x == rect.x && runs.back().clip.y == rect.y &&
+            if (!runs.empty() && !runs.back().model && runs.back().clip.x == rect.x && runs.back().clip.y == rect.y &&
                 runs.back().clip.width == rect.width && runs.back().clip.height == rect.height)
                 runs.back().count += count;
             else
@@ -1327,6 +1377,7 @@ struct SceneWindow
     LinuxWindow& native;
     Swapchain* chain;
     WindowFrames frames;
+    SceneModels models;
     goo_scene::View view;
     petafab_perf::Session profile;
     petafab_perf::Report* perf = nullptr;
@@ -1586,6 +1637,18 @@ struct SceneWindow
         bind_pso(cmd, pso);
         for (const auto& run : paint.runs)
         {
+            if (run.model)
+            {
+                end_render_pass(cmd);
+                const goo_scene::Item& item = *run.model;
+                const float sx = float(target.extent.x) / view.width, sy = float(target.extent.y) / view.height;
+                const Viewport viewport{item.x*sx, item.y*sy, item.w*sx, item.h*sy};
+                if (!models.prepare(device, cmd, target.extent, {frames.timeline, submitted}) ||
+                    !models.draw_model(cmd, data, target.render_view, *run.geometry, item, viewport, run.clip, run.turns)) return false;
+                begin_render_pass(cmd, {.colors={{.render_view=target.render_view, .load=LoadOp::load}}});
+                bind_pso(cmd, pso);
+                continue;
+            }
             auto root = data.allocate_root<AtlasRoot>();
             if (!root.cpu) { end_render_pass(cmd); return false; }
             *root.cpu = { .quads = instances.gpu + run.first, .to_clip = { 2.f / view.width, 2.f / view.height }, .first_sibling = 0xffffffffu, .paths = atlas.paths.bands.gpu };
@@ -1663,7 +1726,7 @@ struct SceneWindow
         BumpAllocator data(frames.slots[slot], get_device_caps(device).root_alignment);
         Recording recording{ cmd, data };
         column.visible = false;
-        ScenePainter paint{ view, fonts, shaped_lines, column, atlas, recording, win, {}, density,
+        ScenePainter paint{ models, timeline, submitted + 1, view, fonts, shaped_lines, column, atlas, recording, win, {}, density,
                             target.extent.x, target.extent.y, {} };
         const bool ok = encode(cmd, data, target, paint, pso, samplers);
         if (!ok) fprintf(stderr, "Window %u paint failed: %d/%d pages, %zu glyphs, %zu quads, %u upload bytes.\n",
