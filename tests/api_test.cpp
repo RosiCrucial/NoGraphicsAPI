@@ -312,7 +312,12 @@ static_assert(sizeof(gpu::TextureFormatInfo) == 16 &&
               offsetof(gpu::TextureFormatInfo, block_extent) == 0 &&
               offsetof(gpu::TextureFormatInfo, bytes_per_block) == 8 &&
               offsetof(gpu::TextureFormatInfo, stencil) == 13);
-static_assert(sizeof(gpu::SwapchainFrame) == 16 && offsetof(gpu::SwapchainFrame, extent) == 8);
+static_assert(offsetof(gpu::SwapchainFrame, extent) == 8);
+#if defined(__linux__)
+static_assert(sizeof(gpu::SwapchainFrame) == 24 && offsetof(gpu::SwapchainFrame, age) == 16);
+#else
+static_assert(sizeof(gpu::SwapchainFrame) == 16);
+#endif
 static_assert(sizeof(gpu::TextureDesc) == 32 && offsetof(gpu::TextureDesc, extent) == 4 && offsetof(gpu::TextureDesc, usage) == 28);
 static_assert(sizeof(gpu::TextureCopyDesc) == 56 && offsetof(gpu::TextureCopyDesc, offset) == 12 &&
               offsetof(gpu::TextureCopyDesc, extent) == 24);
@@ -360,6 +365,9 @@ static_assert(default_uint32x3.x == 0 && default_uint32x3.y == 0 && default_uint
 constexpr gpu::SwapchainFrame default_swapchain_frame{};
 static_assert(default_swapchain_frame.render_view == nullptr &&
               default_swapchain_frame.extent.x == 0 && default_swapchain_frame.extent.y == 0);
+#if defined(__linux__)
+static_assert(default_swapchain_frame.age == 0);
+#endif
 
 constexpr gpu::TextureDesc default_texture{};
 static_assert(default_texture.type == gpu::TextureType::two_d && default_texture.extent.x == 1 &&

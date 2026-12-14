@@ -3,10 +3,13 @@
 #include <X11/Xlib.h>
 #endif
 #include <stdio.h>
+#include <stdlib.h>
 
 int main()
 {
-    void* window = open_example_window(nullptr, 256, 192);
+    // FIFO can wait forever for a frame callback on an unmapped Wayland surface.
+    const char* title = getenv("WAYLAND_DISPLAY") || getenv("WAYLAND_SOCKET") ? "Presentation test" : nullptr;
+    void* window = open_example_window(title, 256, 192);
     if (!window) return 77;
     gpu::LinuxWindow& native = *static_cast<gpu::LinuxWindow*>(window);
     const gpu::DeviceInit init = gpu::create_device({.window = window, .swapchain_format = gpu::Format::bgra8_srgb});
@@ -22,9 +25,8 @@ int main()
     {
         if (i == 2)
         {
-            if (native.wayland_surface) native.extent = {.x = 320, .y = 240};
 #ifdef NOGRAPHICSAPI_X11
-            else
+            if (native.x11_window)
             {
                 Display* display = static_cast<Display*>(native.display);
                 // Bypass the window manager so XSync covers the resize of this unmapped window.
@@ -34,7 +36,10 @@ int main()
                 XSync(display, False);
             }
 #endif
-            if (!pump_example_window(window) || native.extent.x != 320 || native.extent.y != 240)
+            if (!pump_example_window(window)) return 1;
+            // Apply the simulated resize after the initial compositor configure.
+            if (native.wayland_surface) native.extent = {.x = 320, .y = 240};
+            if (native.extent.x != 320 || native.extent.y != 240)
             {
                 fprintf(stderr, "Expected a 320x240 drawable after resize, got %ux%u.\n", native.extent.x, native.extent.y);
                 return 1;

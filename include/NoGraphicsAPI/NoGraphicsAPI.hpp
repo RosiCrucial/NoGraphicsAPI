@@ -19,6 +19,7 @@ struct uint32x3
 };
 
 struct Device;
+struct Swapchain;
 struct CommandPool;
 struct Texture;
 struct RenderView;
@@ -29,6 +30,7 @@ struct GpuHeapOwner;
 struct TextureHeapOwner;
 struct TextureDescriptorHeap;
 struct SamplerDescriptorHeap;
+struct Scissor;
 
 enum class Error : uint8
 {
@@ -97,6 +99,10 @@ struct SubmitDesc
     Span<CommandBuffer* const> commands = {};
     Span<const TimelinePoint> waits = {}; // GPU waits cover all command stages.
     TimelinePoint completion = {}; // Required for every submission.
+#if defined(__linux__)
+    // Optional Wayland hint for submit_and_present. Cover all changes since the previous present, in drawable pixels.
+    const Scissor* present_damage = nullptr;
+#endif
 };
 
 enum class Format : uint8
@@ -496,7 +502,7 @@ struct LinuxWindow
 
 // Vulkan windowed device lifecycle, swapchain format/extent changes, acquire, and presentation stay on the window's event thread.
 // Metal calls may use a render thread; synchronize CAMetalLayer access with native UI/layer changes.
-// The window/layer must outlive the device. Other calls follow the object-level threading contract below.
+// Keep the window/layer alive until device destruction or explicit Linux swapchain detachment.
 struct DeviceDesc
 {
     void* window = nullptr; // HWND, LinuxWindow*, or CAMetalLayer*. Null creates a headless device.
@@ -522,6 +528,9 @@ struct SwapchainFrame
 {
     RenderView* render_view = nullptr;
     uint32x2 extent = {};
+#if defined(__linux__)
+    uint64 age = 0; // Wayland: 1 for the previous submission, 0 when the image needs a full redraw.
+#endif
 };
 
 struct TextureDesc
@@ -713,6 +722,9 @@ struct RenderingDesc
     Span<const ColorAttachment> colors = {};
     DepthAttachment depth = {};
     StencilAttachment stencil = {};
+#if defined(__linux__)
+    const Scissor* render_area = nullptr; // Restricts loads, clears, stores and initial scissor. Viewport stays full size.
+#endif
 };
 
 enum class RenderingFlags : uint32
@@ -763,6 +775,16 @@ void wait_idle(Device* device) noexcept;
 // submit_and_present prepares the image for presentation after all submitted buffers.
 // Empty while the drawable extent is zero. A nonempty acquire must be submitted with submit_and_present on queue zero.
 [[nodiscard]] SwapchainFrame acquire(CommandBuffer* commands) noexcept;
+#if defined(__linux__)
+// Additional windows use the same display protocol, queue, format and present mode.
+// Keep each LinuxWindow alive through destroy_swapchain. The first remaining chain is the default.
+// Create and acquire on the window thread. Finish each acquire with submit_and_present before acquiring another.
+// After wait_idle, destroy a chain to detach its window. destroy_device detaches all remaining windows.
+[[nodiscard]] Swapchain* get_swapchain(Device* device) noexcept;
+[[nodiscard]] Swapchain* create_swapchain(Device* device, const LinuxWindow& window) noexcept;
+void destroy_swapchain(Swapchain* swapchain) noexcept;
+[[nodiscard]] SwapchainFrame acquire_swapchain(CommandBuffer* commands, Swapchain* swapchain) noexcept;
+#endif
 #if defined(__APPLE__)
 // Borrow a CAMetalDisplayLink drawable from this device's layer. Retained until submission; uses ordinary presentation, ignoring the present interval.
 [[nodiscard]] SwapchainFrame acquire_metal_drawable(CommandBuffer* commands, void* drawable) noexcept;

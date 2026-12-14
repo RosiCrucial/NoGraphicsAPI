@@ -37,6 +37,11 @@ conventional feature checked by device creation.
 | Texture features | Compression is reported through `DeviceCaps`; exact format and usage support is queried with `supports_texture_format`. |
 | Presentation | `VK_KHR_surface`, `VK_KHR_get_surface_capabilities2`, `VK_KHR_swapchain` and the Win32, Wayland or Xlib surface extension. |
 
+Linux windows on the same display protocol can share a device and queue zero.
+Use `create_swapchain` for each additional window and `acquire_swapchain` to select it.
+Submit and present each acquired image before acquiring another. After `wait_idle`,
+`destroy_swapchain` detaches a window. The first remaining chain becomes the default.
+
 Windowed devices use `VK_KHR_surface_maintenance1` and [`VK_KHR_swapchain_maintenance1`][swapchain-maintenance]
 when available, with the original EXT variants also accepted. Swapchain maintenance supplies a completion
 fence for each presentation. Drivers without maintenance use core presentation with one render-finished
@@ -253,8 +258,9 @@ viewport, scissor, and the public depth/stencil state are set independently on t
 Rendering uses `vkCmdBeginRendering` and `vkCmdEndRendering`. `RenderView` represents the persistent
 image view needed for attachment use, but there is no render-pass or framebuffer object. Attachment
 load/store state and clears are specified at the rendering call. Barriers remain explicit and are
-not implied by rendering boundaries. Each `begin_render_pass()` sets a full render-area viewport and
-scissor and disables depth/stencil, preventing state from leaking between passes. Applications call
+not implied by rendering boundaries. Each `begin_render_pass()` sets a full attachment viewport and
+scissor and disables depth/stencil. On Linux, `RenderingDesc::render_area` restricts attachment operations and the initial
+scissor to a nonempty rectangle within the attachments. Keep draws inside that rectangle. Applications call
 `set_viewport()`, `set_scissor()`, or `set_depth_stencil()` after beginning a pass to override those defaults.
 Bind a graphics or mesh PSO inside each pass before drawing, including resumed segments; relying on a
 previous pass's pipeline binding is outside the API contract.
@@ -328,6 +334,12 @@ On Linux, pass a pointer to a `gpu::LinuxWindow` as `DeviceDesc::window`. Set `d
 or `x11_window`, and keep the structure and native handles alive until device destruction.
 Update `extent` in drawable pixels on the event thread after a resize. Wayland takes the image size from this field.
 X11 uses the surface size reported by Vulkan. With VSync disabled, Wayland uses mailbox and X11 uses immediate presentation.
+
+On Wayland, `SubmitDesc::present_damage` can point to a nonempty in-bounds rectangle in drawable pixels.
+Include every change since the previous presentation. Use null for full damage, including the first frame and after resizing.
+The entire image must be correct. A Wayland frame with `age` N retains the pixels from N submissions ago.
+Redraw the union of all changes since that submission, even if intermediate presentations were discarded.
+An age of zero requires a full redraw. Without `VK_KHR_incremental_present`, age stays zero and the driver presents the full image.
 
 For presentation, `acquire(commands)` returns a swapchain-owned `RenderView` and extent, or an empty frame
 while the drawable extent is zero. Later command buffers in the same submission may also access the image.

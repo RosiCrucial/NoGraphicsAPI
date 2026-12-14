@@ -1,5 +1,12 @@
 find_package(Threads REQUIRED)
 
+if(TARGET example_goo_atlas)
+    add_executable(test_goo_performance ../examples/goo_atlas/shrine/performance_test.cpp)
+    target_include_directories(test_goo_performance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+    NoGraphicsAPI_disable_exceptions(test_goo_performance)
+    add_test(NAME test_goo_performance COMMAND test_goo_performance)
+endif()
+
 if(TARGET NoGraphicsAPI_linux_window)
     add_executable(test_presentation presentation_linux_test.cpp)
     NoGraphicsAPI_disable_exceptions(test_presentation)
