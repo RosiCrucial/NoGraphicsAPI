@@ -1,4 +1,5 @@
 #include "atlas_shared.h"
+#include "shrine/text.h"
 #include "shrine/curve_path.hpp"
 #include "shrine/panel.hpp"
 #include "shrine/gui.hpp"
@@ -17,6 +18,7 @@
 #endif
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include "shrine/raster.h"
 #include FT_OUTLINE_H
 #ifdef GOO_COMPONENT_FONTCONFIG
 #include <fontconfig/fontconfig.h>
@@ -46,12 +48,7 @@ namespace {
     constexpr int cell = 16, max_pages = 25; // HUD + 24 four-cell pages cover printable ASCII.
     constexpr int quad_limit = 1024;
     Format canvas_format = Format::bgra8_srgb;
-    struct Glyph
-    {
-        int page, x, y, w, h, left, top;
-        float advance;
-        bool ready;
-    };
+    using goo_text::Glyph;
     struct Page
     {
         PlacedTexture image{};

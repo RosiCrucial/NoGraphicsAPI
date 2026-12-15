@@ -1,7 +1,7 @@
 #pragma once
 #include <SDL3/SDL.h>
 #include "input_mask.hpp"
-#include "foil_input.h"
+#include "display.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -31,16 +31,7 @@ namespace goo_scene {
         mutable std::shared_ptr<const LinePaint> paint;
     };
 
-    struct Rect
-    {
-        float x, y, w, h;
-        bool contains(float px, float py) const { return foil_input::inside(px, py, x, y, w, h); }
-        Rect intersect(Rect b) const
-        {
-            float left = std::max(x, b.x), top = std::max(y, b.y);
-            return { left, top, std::max(0.f, std::min(x+w, b.x+b.w) - left), std::max(0.f, std::min(y+h, b.y+b.h) - top) };
-        }
-    };
+    using Rect = goo_display::Box;
 
     struct ScrollPane
     {
@@ -79,6 +70,7 @@ namespace goo_scene {
         std::shared_ptr<const SelectionLine> selection_line;
         float x, y, w, h, size, radius, border, spacing;
         int fill, stroke, ink;
+        int paint_op = -1, paint_brush = -1;
         int focus_stroke = 0x638052;
         int pressed_fill = -1;
         int end_fill = -1;
@@ -97,7 +89,7 @@ namespace goo_scene {
         float surface_scale = 256, light_angle = 0, light_period_ms = 0;
         bool surface_ink = false;
         bool action, enabled, sensitive = false;
-        bool context_menu = false, dismiss_on_blur = false;
+        bool context_menu = false, dismiss_on_blur = false, direct = false;
         bool observe_hover = false, pick_under_pointer = false, text_selection = false, latest_drag = false, edge_motion_on_tick = false;
         float drag_top_edge = 0, drag_bottom_edge = 0;
         int active_drag_edge = 0;
@@ -137,20 +129,19 @@ namespace goo_scene {
         std::string keywords;
         std::vector<std::string> host_keys;
         bool boolean_input() const { return kind == "checkbox" || kind == "switch"; }
+        bool should_shape(const char* text, size_t length) const
+        {
+            if (masked || surface_ink) return false;
+            if (shaped_text || rtl) return true;
+            for (size_t i=0; i<length; ++i)
+                if ((unsigned char)text[i] >= 0xcc) return true;
+            return false;
+        }
         bool multiline() const { return kind == "textarea" || kind == "editor"; }
         bool editable() const
         {
             return multiline() || kind == "input" || kind == "otp-input" || (kind == "combobox" && searchable && expanded);
         }
-        bool hit_bounds(float px, float py) const
-        {
-            if (!foil_input::inside(px, py, x, y, w, h)) return false;
-            if (kind != "arc") return true;
-            const float dx = px - x - w * .5f, dy = py - y - h * .5f;
-            const double turn = SDL_atan2(dx, -dy) / 6.283185307179586;
-            return foil_input::arc(dx, dy, SDL_min(w, h) * .5, border, turn < 0 ? turn + 1 : turn, arc_start, arc_end);
-        }
-
         bool focusable() const
         {
             return enabled && (action || editable());
@@ -232,7 +223,13 @@ namespace goo_scene {
     inline bool decode_item(const Record& obj, Item& i)
     {
         if (!obj.is_object() || !string(obj, "id", i.id) || !string(obj, "kind", i.kind) || !string(obj, "font", i.font, "goo-Sans400") ||
-            !string(obj, "value", i.value) || !string(obj, "placeholder", i.placeholder) || !number(obj, "x", i.x, 0, true) ||
+            !string(obj, "value", i.value) || !string(obj, "placeholder", i.placeholder))
+            return false;
+        if constexpr (requires { obj.paint(i); })
+        {
+            if (!obj.paint(i)) return false;
+        }
+        else if (!number(obj, "x", i.x, 0, true) ||
             !number(obj, "y", i.y, 0, true) || !number(obj, "w", i.w, 0, true) || !number(obj, "h", i.h, 0, true) || !number(obj, "size", i.size, 14) ||
             !number(obj, "radius", i.radius, 0) || !number(obj, "border", i.border, 0) || !number(obj, "letterSpacing", i.spacing, 0) ||
             !number(obj, "fillOpacity", i.fill_opacity, 1) || i.fill_opacity < 0 || i.fill_opacity > 1 ||
@@ -310,7 +307,9 @@ namespace goo_scene {
         if (obj.contains("contextMenu") && !obj["contextMenu"].is_boolean()) return false;
         i.context_menu = obj.value("contextMenu", false);
         if (obj.contains("dismissOnBlur") && !obj["dismissOnBlur"].is_boolean()) return false;
+        if (obj.contains("activateOnClick") && !obj["activateOnClick"].is_boolean()) return false;
         i.dismiss_on_blur = obj.value("dismissOnBlur", false);
+        i.direct = obj.value("activateOnClick", false);
         if (!string(obj, "dismissThrough", i.dismiss_through) ||
             (!i.dismiss_through.empty() && i.interaction != "dismiss")) return false;
         i.action = obj.value("action", false);

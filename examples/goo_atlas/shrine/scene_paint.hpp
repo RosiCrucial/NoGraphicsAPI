@@ -3,15 +3,13 @@ struct SceneFonts
 {
     FontPaths outlines;
     FT_Library library = nullptr;
-    FT_Face unicode_fallback = nullptr, cjk_fallback = nullptr;
-    std::array<FT_Face,2> script_fallback{};
-    std::array<bool,2> tried_script{};
+    FT_Face cjk_fallback = nullptr;
+    FT_Face fallback_faces[foil_input::fallbackCount]{};
+    bool tried[foil_input::fallbackCount]{};
     bool tried_cjk = false;
-    bool tried_fallback = false;
     std::map<std::string, FT_Face> faces;
-    std::map<std::tuple<FT_Face, int, uint32_t>, Glyph> cached;
-    std::map<std::tuple<FT_Face, int, uint32_t>, const Glyph*> codepoints;
-    int active_page = -1;
+    goo_text::Cache cached;
+    goo_text::Run run;
     uint64 atlas_generation = 0;
     float glyph_density = 0;
     bool full = false;
@@ -20,25 +18,19 @@ struct SceneFonts
     {
         // Pages keep their texture and descriptor. reserve_patch() orders new copies after
         // earlier fragment reads on the same queue. Only CPU-side coordinates expire.
-        codepoints.clear();
         cached.clear();
-        active_page = -1;
         full = false;
-        shelf_x = shelf_y = shelf_height = 0;
         glyph_density = density;
         ++atlas_generation;
     }
 
-    int shelf_x = 0, shelf_y = 0, shelf_height = 0;
 
     ~SceneFonts()
     {
         for (auto& entry : faces)
             FT_Done_Face(entry.second);
-        for (auto f:script_fallback) if (f) FT_Done_Face(f);
+        for (FT_Face f : fallback_faces) if (f) FT_Done_Face(f);
         if (cjk_fallback) FT_Done_Face(cjk_fallback);
-        if (unicode_fallback)
-            FT_Done_Face(unicode_fallback);
         if (library)
             FT_Done_FreeType(library);
     }
@@ -175,46 +167,32 @@ struct SceneFonts
         return result;
     }
 
+    FT_Face fallback_face(int i)
+    {
+        if (tried[i]) return fallback_faces[i];
+        tried[i] = true;
+        FT_Face& face = fallback_faces[i];
+        if (const char* dir = SDL_getenv("PETAFAB_FONT_DIR")) {
+            char* file = nullptr;
+            SDL_asprintf(&file, "%s/%s.ttf", dir, foil_input::fallback[i]);
+            FT_New_Face(library, file, 0, &face);
+            SDL_free(file);
+            if (!face && (i == 1 || i == 2)) {
+                SDL_asprintf(&file, "%s/%s-Regular.ttf", dir, foil_input::fallback[i]);
+                FT_New_Face(library, file, 0, &face);
+                SDL_free(file);
+            }
+        }
+#ifdef GOO_COMPONENT_FONTCONFIG
+        if (!face && (i == 1 || i == 2))
+            face = open_face(i == 1 ? "Noto Sans Hebrew" : "Noto Naskh Arabic", FC_WEIGHT_REGULAR);
+#endif
+        return face;
+    }
+
     FT_UInt resolve_glyph(FT_Face& f, uint32_t cp)
     {
-        // Preserve the chosen face wherever it covers the character. The
-        // optional bundled fallback is opened only on a missing glyph.
-        FT_UInt glyph_index = FT_Get_Char_Index(f, cp);
-        if (!glyph_index && !tried_fallback)
-        {
-            tried_fallback = true;
-            const char* dir = getenv("PETAFAB_FONT_DIR");
-            if (dir)
-                FT_New_Face(library, (std::string(dir) + "/inter-fallback.ttf").c_str(), 0, &unicode_fallback);
-        }
-        if (!glyph_index && unicode_fallback)
-        {
-            glyph_index = FT_Get_Char_Index(unicode_fallback, cp);
-            if (glyph_index) f = unicode_fallback;
-        }
-        if (!glyph_index && cp >= 0x0590 && cp <= 0x08ff) {
-            const int language = cp < 0x600 ? 0 : 1;
-            FT_Face& fallback = script_fallback[language];
-            if (!tried_script[language]) {
-                tried_script[language] = true;
-                // Packaged faces have stable identity and avoid a system font search on first use.
-                if (const char* dir = SDL_getenv("PETAFAB_FONT_DIR")) {
-                    char* file = nullptr;
-                    SDL_asprintf(&file, "%s/%s", dir, language ? "NotoNaskhArabic-Regular.ttf" : "NotoSansHebrew-Regular.ttf");
-                    FT_Face packaged = nullptr;
-                    if (SDL_GetPathInfo(file, nullptr) && !FT_New_Face(library, file, 0, &packaged)) {
-                        if (FT_Get_Char_Index(packaged, cp)) fallback = packaged;
-                        else FT_Done_Face(packaged);
-                    }
-                    SDL_free(file);
-                }
-#ifdef GOO_COMPONENT_FONTCONFIG
-                if (!fallback)
-                    fallback = open_face(language ? "Noto Naskh Arabic" : "Noto Sans Hebrew", FC_WEIGHT_REGULAR, cp);
-#endif
-            }
-            if (fallback && (glyph_index = FT_Get_Char_Index(fallback, cp))) f = fallback;
-        }
+        FT_UInt glyph_index = goo_text::resolve(*this, f, cp);
         if (!glyph_index && !tried_cjk)
         {
             if (const char* path = getenv("PETAFAB_CJK_FONT"))
@@ -242,27 +220,21 @@ struct SceneFonts
 
     const Glyph* get(Atlas& a, Recording& frame, FT_Face f, int size, uint32_t cp)
     {
-        auto key=std::make_tuple(f,size,cp);
-        if (auto it=codepoints.find(key);it!=codepoints.end()) return it->second;
-        FT_UInt glyph_index=resolve_glyph(f,cp);
-        if (const auto* glyph=get_index(a,frame,f,size,glyph_index)) { codepoints.emplace(key,glyph); return glyph; }
-        return nullptr;
+        // Scalar keys are distinct from shaped glyph IDs. Alias fallback glyphs
+        // to the resolved face so missing code points share one uploaded mask.
+        const goo_text::Cache::Key key{size_t(f), float(size), cp | 0x80000000u};
+        if (const Glyph* hit=cached.find(key)) return hit;
+        FT_UInt index=resolve_glyph(f,cp);
+        const Glyph* g=get_index(a,frame,f,size,index);
+        return g ? cached.insert(key,*g,true) : nullptr;
     }
 
     const Glyph* get_index(Atlas& a, Recording& frame, FT_Face f, int size, FT_UInt glyph_index)
     {
-        const auto key = std::make_tuple(f, size, uint32_t(glyph_index));
-        auto it = cached.find(key);
-        if (it != cached.end()) return &it->second;
-        if (FT_Set_Pixel_Sizes(f, 0, size) || FT_Load_Glyph(f, glyph_index, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) || FT_Render_Glyph(f->glyph, FT_RENDER_MODE_NORMAL))
-            return nullptr;
-        FT_GlyphSlot slot = f->glyph;
+        const goo_text::Cache::Key key{size_t(f), float(size), glyph_index};
+        if (const Glyph* hit = cached.find(key)) return hit;
         Glyph g{};
-        g.advance = float(slot->linearHoriAdvance) / 65536.f;
-        g.left = slot->bitmap_left;
-        g.top = slot->bitmap_top;
-        g.w = int(slot->bitmap.width);
-        g.h = int(slot->bitmap.rows);
+        if (!goo_text::load(f, size, glyph_index) || !goo_text::render(f->glyph, g)) return nullptr;
         if (g.w && g.h)
         {
             constexpr int extent = 512;
@@ -272,32 +244,14 @@ struct SceneFonts
                 fprintf(stderr, "Glyph %u at %d px needs %dx%d, frame uploads %u bytes.\n", glyph_index, size, w, h, frame.bytes);
                 return nullptr;
             }
-            const foil_input::Shelf shelf = foil_input::shelf(shelf_x, shelf_y, shelf_height, w, h, extent);
-            if (active_page < 0 || shelf.advance)
-            {
-                if (active_page + 1 == max_pages)
-                {
-                    full = true;
-                    return nullptr;
-                }
-                if (++active_page == a.count && !allocate_page(a, frame, extent))
-                    return nullptr;
-            }
-            shelf_x = int(shelf.x);
-            shelf_y = int(shelf.y);
-            g.page = active_page;
-            g.x = shelf_x + 1;
-            g.y = shelf_y + 1;
+            if (!cached.place(g, extent, max_pages)) { full = true; return nullptr; }
+            if (g.page == a.count && !allocate_page(a, frame, extent)) return nullptr;
             // Only the glyph and its one-pixel filtering border are ever sampled.
-            byte* patch = reserve_patch(frame, a.pages[g.page], shelf_x, shelf_y, w, h);
+            byte* patch = reserve_patch(frame, a.pages[g.page], g.x - 1, g.y - 1, w, h);
             if (!patch) return nullptr;
-            memset(patch, 0, w * h);
-            for (int y = 0; y < g.h; ++y)
-                memcpy(patch + size_t(y + 1) * w + 1, slot->bitmap.buffer + y * slot->bitmap.pitch, size_t(g.w));
-            shelf_x += w;
-            shelf_height = int(shelf.height);
+            goo_text::mask(f->glyph->bitmap, patch);
         }
-        return &cached.emplace(key, g).first->second;
+        return cached.insert(key,g);
     }
 };
 #ifdef GOO_BIDI
@@ -475,10 +429,7 @@ struct ScenePainter
         local_animation = true;
         const Uint64 period = Uint64(i.spin_ms) * SDL_NS_PER_MS;
         float t = float((sample_ns-scene.motion_epoch_ns) % period) / float(period);
-        if (i.spin == Spin::bounce) t = 2 * std::min(t,1.f-t);
-        if (i.spin == Spin::ease || i.spin == Spin::bounce) t = t<0.5f ? 2*t*t : 1-2*(1-t)*(1-t);
-        if (i.spin == Spin::quint) { const float u = 1-t; t = 1-u*u*u*u*u; }
-        return i.image_turns+t;
+        return i.image_turns + float(foil_input::turn(t, int(i.spin) - 1));
     }
 
     Scissor scissor(const goo_scene::Rect& r) const
@@ -520,9 +471,9 @@ struct ScenePainter
 
 #ifdef GOO_BIDI
     bool bidi_line(const goo_scene::Item& item,const std::string& text,FT_Face face,float x,float base,
-                   float width,bool editing,float left_inset,float right_inset,bool plain,int ink) {
+                   float width,bool editing,float left_inset,float right_inset,bool plain,int ink,const ShapedLine* prepared=nullptr) {
         const int pixels=std::max(1,int(std::round(item.size*density)));
-        const ShapedLine& shaped = shaped_lines.get(fonts, face, text.c_str(), text.size(), pixels, item.rtl, item.sensitive);
+        const ShapedLine& shaped = prepared ? *prepared : shaped_lines.get(fonts, face, text.c_str(), text.size(), pixels, item.rtl, item.sensitive);
         float scale=item.size/pixels;
         float advance_scale=width>=0 && shaped.width>0 ? width/shaped.width : scale;
         float measured=shaped.width*advance_scale;
@@ -590,7 +541,7 @@ struct ScenePainter
         FT_Face face = face_override ? face_override : fonts.face(item.font);
         if (!face) return false;
 #ifdef GOO_BIDI
-        if (item.shaped_text && !item.masked)
+        if (item.should_shape(text.data(),text.size()))
             return bidi_line(item,text,face,x,base,width,editing,left_inset,right_inset,plain,ink_override);
 #endif
         // Reuse large material masks while scrubbing the type size. Advances still scale continuously.
@@ -598,14 +549,8 @@ struct ScenePainter
         const float mask = item.surface_ink ? float(foil_input::mask(target)) : target;
         const int pixels = int(fminf(448.f, fmaxf(1.f, roundf(mask))));
         const float scale = item.size / float(pixels);
-        struct Placed
-        {
-            size_t byte;
-            const Glyph* glyph;
-            float advance;
-        };
-        std::vector<Placed> glyphs;
-        float measured = 0;
+        goo_text::Run& glyphs = fonts.run;
+        glyphs.begin(int(text.size()));
         for (size_t at = 0; at < text.size();)
         {
             size_t end = goo_scene::next(text, at);
@@ -613,18 +558,11 @@ struct ScenePainter
             const Glyph* g = fonts.get(atlas, frame, face, pixels, cp);
             if (!g)
                 return false;
-            float advance = g->advance * scale + (end == text.size() ? 0 : item.spacing);
-            glyphs.push_back({ at, g, advance });
-            measured += advance;
+            glyphs.add(int(at), g, scale, end == text.size() ? 0 : item.spacing);
             at = end;
         }
-        float ratio = width >= 0 && measured > 0 ? width / measured : 1;
-        if (item.text_end) x-=measured*ratio;
-        if (!item.input_alignment.empty()) {
-            // Keep long values on the normal horizontal scroll path.
-            const float slack = std::max(0.f, item.w - 2 * (x - item.x) - measured * ratio);
-            x += item.input_alignment == "center" ? slack * .5f : slack;
-        }
+        float ratio = glyphs.fit(width);
+        x = glyphs.origin(x, ratio, item.x, item.w, item.text_end, item.input_alignment.empty() ? 0 : item.input_alignment == "center" ? 1 : 2);
         float left = item.x + left_inset, right = item.x + item.w - right_inset;
         if (item.editable() && !plain)
         {
@@ -632,13 +570,10 @@ struct ScenePainter
             right -= std::min(3.f, item.w / 2);
             if (editing)
             {
-                float cursor = x;
-                for (const auto& placed : glyphs)
-                    if (placed.byte < scene.caret)
-                        cursor += placed.advance * ratio;
+                const float cursor = glyphs.cursor(x,ratio,scene.caret);
                 scene.scroll_x = std::max(0.f, std::min(scene.scroll_x, cursor - left));
                 scene.scroll_x = std::max(scene.scroll_x, cursor - right + 2);
-                scene.selection_fits = item.spacing >= 0 && scene.scroll_x == 0 && x >= left && x + measured * ratio <= right - 2;
+                scene.selection_fits = item.spacing >= 0 && scene.scroll_x == 0 && x >= left && x + glyphs.measured * ratio <= right - 2;
                 x -= scene.scroll_x;
             }
         }
@@ -753,24 +688,51 @@ struct ScenePainter
             caret=start+int(scene.preedit.size());
         }
         const int n=int(source->size());
-        bool changed = doc.fold_version!=item.fold_version || doc.no_wrap!=item.document_no_wrap || doc.width!=width || doc.size!=item.size || doc.density!=density || doc.spacing!=item.spacing ||
+        bool changed = doc.shaped!=item.shaped_text || doc.rtl!=item.rtl || doc.fold_version!=item.fold_version ||
+                       doc.no_wrap!=item.document_no_wrap || doc.width!=width || doc.size!=item.size || doc.density!=density || doc.spacing!=item.spacing ||
                        SDL_strcmp(doc.font,item.font.c_str()) || doc.length!=n || !doc.text || SDL_memcmp(doc.text,source->data(),n);
         if (changed) {
-            doc.allocate(n); doc.no_wrap=item.document_no_wrap; doc.max_horizontal=0;
-            doc.length=n; doc.width=width; doc.size=item.size; doc.density=density; doc.spacing=item.spacing;
+            if (doc.capacity < n+2) doc.text=(char*)SDL_realloc(doc.text,n+2);
+            doc.begin(n,width,item.document_no_wrap);
+            doc.size=item.size; doc.density=density; doc.spacing=item.spacing;
             SDL_strlcpy(doc.font,item.font.c_str(),sizeof(doc.font));
             SDL_memcpy(doc.text,source->c_str(),n+1);
-            doc.prefix[0]=0; doc.rows[0]=0; doc.count=1;
             const int pixels=SDL_max(1,int(SDL_roundf(item.size*density)));
             FT_Face face=fonts.face(item.font);
             if (!face || FT_Set_Pixel_Sizes(face,0,pixels)) return false;
             // Measure each scalar once per reflow. Only visible glyphs enter the GPU atlas.
             float ascii[128]{};
             bool measured[128]{};
-            doc.fold_version=item.fold_version; doc.logical[0]=0; doc.ends[0]=n;
-            int word_break=0, logical=0, hidden_until=-1;
+            doc.fold_version=item.fold_version;
+            doc.shaped=item.shaped_text;
+            doc.rtl=item.rtl;
+            int hidden_until=-1;
             size_t fold=0;
+#ifdef GOO_BIDI
+            int paragraph=0;
+#endif
             for (int at=0; at<n;) {
+#ifdef GOO_BIDI
+                if (at==paragraph && !item.styled_editor) {
+                    int stop=at;
+                    while (stop<n && doc.text[stop]!='\n') ++stop;
+                    paragraph=stop+1;
+                    if (doc.line>hidden_until && stop>at && item.should_shape(doc.text+at,stop-at)) {
+                        const ShapedLine& run=shaped_lines.get(fonts,face,doc.text+at,stop-at,pixels,item.rtl,item.sensitive);
+                        doc.advances=(float*)SDL_realloc(doc.advances,sizeof(float)*(stop-at));
+                        for (int k=0;k<stop-at;++k) doc.advances[k]=-1;
+                        for (const ShapedLine::Segment& seg:run.segments) doc.advances[seg.first]=(seg.right-seg.left)*item.size/pixels;
+                        const int start=at;
+                        while (at<stop) {
+                            int next=at+1;
+                            while (next<stop && doc.advances[next-start]<0) ++next;
+                            doc.push(at,next,(unsigned char)doc.text[at],fmaxf(0,doc.advances[at-start]),true,true,false);
+                            at=next;
+                        }
+                        continue;
+                    }
+                }
+#endif
                 int end=int(goo_scene::next(*source,at));
                 uint32 cp=codepoint(*source,at,end);
                 float advance=0;
@@ -785,35 +747,21 @@ struct ScenePainter
                         if (cp=='\t') advance*=4;
                         if (cp<128) {ascii[cp]=advance; measured[cp]=true;}
                     }
-                    if (logical>hidden_until && !doc.no_wrap && at>doc.rows[doc.count-1] && doc.pos_x(doc.count-1,at)+advance>width) {
-                        int cut=word_break>doc.rows[doc.count-1] ? word_break : at;
-                        doc.ends[doc.count-1]=cut;
-                        doc.rows[doc.count]=cut; doc.logical[doc.count]=logical; doc.ends[doc.count++]=n;
-                        word_break=0;
-                    }
                 }
-                for (int inner=at+1;inner<end;++inner) doc.prefix[inner]=doc.prefix[at];
-                doc.prefix[end]=doc.prefix[at]+advance;
-                if (doc.no_wrap) doc.max_horizontal=SDL_max(doc.max_horizontal,doc.pos_x(doc.count-1,end)-width+1);
+                const bool shown=doc.line>hidden_until;
                 if (cp=='\n') {
-                    if (logical>hidden_until) doc.ends[doc.count-1]=at;
-                    while (fold<item.folds.size() && item.folds[fold].first<=logical) {
+                    while (fold<item.folds.size() && item.folds[fold].first<=doc.line) {
                         if (item.folds[fold].closed) hidden_until=SDL_max(hidden_until,item.folds[fold].last);
                         ++fold;
                     }
-                    ++logical;
-                    if (logical>hidden_until) {
-                        doc.rows[doc.count]=end;doc.logical[doc.count]=logical;doc.ends[doc.count++]=n;
-                    }
-                    word_break=0;
                 }
-                else if (cp==' ' || cp=='\t') word_break=end;
+                doc.push(at,end,cp,advance,shown,doc.line+1>hidden_until,true);
                 at=end;
             }
         }
         int caret_row=doc.row_for(caret);
         if (doc.no_wrap && focus && (doc.last_caret!=caret || changed)) {
-            float current=doc.pos_x(caret_row,caret);
+            float current=doc.column(caret_row,caret);
             doc.horizontal_scroll=SDL_clamp(doc.horizontal_scroll,current-width+1,current);
         }
         doc.horizontal_scroll=SDL_clamp(doc.horizontal_scroll,0.f,doc.max_horizontal);
@@ -821,8 +769,7 @@ struct ScenePainter
         if (!n && !item.placeholder.empty() && item.style=="component-input")
             if (!line(item,item.placeholder,doc.x,doc.y+item.size,-1,false,0,0,true,0x737373)) return false;
         if (focus && (doc.last_caret!=caret || changed)) {
-            if (caret_row<doc.first) doc.first=caret_row;
-            if (caret_row>=doc.first+doc.visible) doc.first=caret_row-doc.visible+1;
+            doc.reveal(caret_row);
             if (!item.scroll_group.empty())
                 for (const auto& other:scene.items) if (other.id!=item.id && item.scroll_group==other.scroll_group)
                     if (auto* peer=scene.documents.find(other.id.c_str())) { peer->first=doc.first; peer->scroll(0); }
@@ -845,7 +792,26 @@ struct ScenePainter
             if (item.kind=="editor" && !item.styled_editor && first_row) {
                 if (!line(item,std::to_string(logical+1),item.x+25,base,-1,false,0,0,true,0x737373)) return false;
             }
-            if (focus && scene.preedit.empty()) {
+            bool directional=false;
+#ifdef GOO_BIDI
+            if (!item.styled_editor && end>start && item.should_shape(doc.text+start,end-start)) {
+                directional=true;
+                const int pixels=SDL_max(1,int(SDL_roundf(item.size*density)));
+                FT_Face face=fonts.face(item.font);
+                const ShapedLine& run=shaped_lines.get(fonts,face,doc.text+start,end-start,pixels,item.rtl,item.sensitive);
+                const float scale=item.size/pixels;
+                if (!doc.visual(row))
+                    for (size_t j=0;j<run.stops.size();++j)
+                        doc.record(row,start+int(run.stops[j].first),run.stops[j].second*scale);
+                if (focus && scene.preedit.empty() && scene.anchor!=scene.caret) {
+                    for (const ShapedLine::Segment& seg:run.segments)
+                        if (start+seg.first>=SDL_min(scene.anchor,scene.caret) && start+seg.last<=SDL_max(scene.anchor,scene.caret))
+                            box(list,doc.x+seg.left*scale,top,(seg.right-seg.left)*scale,doc.pitch,0xc5d9ec);
+                }
+                if (!bidi_line(item,*source,face,doc.x,base,-1,false,0,0,true,-1,&run)) return false;
+            }
+#endif
+            if (!directional && focus && scene.preedit.empty()) {
                 int lo=SDL_max(start,int(SDL_min(scene.caret,scene.anchor)));
                 int hi=SDL_min(end,int(SDL_max(scene.caret,scene.anchor)));
                 if (hi>lo) box(list,doc.x+doc.pos_x(row,lo),top,doc.pos_x(row,hi)-doc.pos_x(row,lo),doc.pitch,0xc5d9ec);
@@ -858,7 +824,7 @@ struct ScenePainter
                 else for (float dx=0; dx<w; dx+=4) box(list,xx+dx,base+2.f,SDL_min(2.f,w-dx),1.4f,0xcc3333);
             }
             int visible_start=start,visible_end=end;
-            if (doc.no_wrap) {
+            if (doc.no_wrap && !directional) {
                 visible_start=int(goo_scene::previous(*source,doc.nearest(row,doc.horizontal_scroll)));
                 visible_start=SDL_max(visible_start,start);
                 visible_end=SDL_min(end,int(goo_scene::next(*source,doc.nearest(row,doc.horizontal_scroll+width))));
@@ -893,7 +859,7 @@ struct ScenePainter
             }
             // The optional editor keyword list is supplied by the language specimen.
             // The viewport shares advances between the plain text, colored runs and caret.
-            for (int at=visible_start; !item.styled_editor && at<visible_end;) {
+            for (int at=visible_start; !directional && !item.styled_editor && at<visible_end;) {
                 int stop=at+1, ink=-1;
                 unsigned char c=(unsigned char)doc.text[at];
                 if (c=='\t') { ++at; continue; }
@@ -927,7 +893,7 @@ struct ScenePainter
                 at=stop;
             }
             if (focus && item.document_caret && row==caret_row) {
-                float x=doc.x+doc.pos_x(row,caret);
+                float x=doc.x+doc.column(row,caret);
                 if (!base_area)
                     box(list,x,top,1,doc.pitch,0x171717);
                 else if (active_caret && scene.caret_visible)
@@ -962,6 +928,14 @@ struct ScenePainter
         return true;
     }
 
+    static Quad shader_quad(const goo_display::Tile& tile)
+    {
+        static_assert(sizeof(Quad) == sizeof(goo_display::Tile));
+        Quad quad;
+        SDL_memcpy(&quad, &tile, sizeof(quad));
+        return quad;
+    }
+
     bool paint()
     {
         scene.input_stops.clear();
@@ -973,8 +947,11 @@ struct ScenePainter
         if (!field || field->kind != "textarea" || field->style != "base" ||
             !(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS))
             scene.caret_wake_ms = 0;
-        for (const auto& i : scene.items)
+        using Op = goo_display::Op;
+        for (int index = 0; index < scene.display.count; ++index)
         {
+            const goo_display::Command& cmd = scene.display.commands[index];
+            const goo_scene::Item& i = scene.items[cmd.source];
             // Paint only the transient range. The host's prepared list is the
             // unchanged base for subsequent splices and for authoritative release.
             if (scene.preview && scene.preview->bounds.w > 0 && &i == &scene.items[scene.preview->before])
@@ -988,15 +965,11 @@ struct ScenePainter
                     box(list,b.x,b.y,b.w,b.h,local.fill,0,0,local.fill);
                 }
             }
-            goo_scene::Rect window_box{0, 0, float(scene.width), float(scene.height)};
-            auto clip = i.clip ? window_box.intersect(*i.clip) : window_box;
-            float shadow_pad = 3.f*i.shadow_sigma;
-            auto visible = clip.intersect({i.x-shadow_pad, i.y-shadow_pad, i.w+2.f*shadow_pad, i.h+2.f*shadow_pad});
-            if (visible.w <= 0 || visible.h <= 0)
-                continue;
+            const goo_display::Box& clip = cmd.clip;
+            const goo_display::Box& visible = cmd.visible;
             const auto rect = scissor(i.kind == "wrapping-fields" || i.multiline() ? visible : clip);
             if (!rect.width || !rect.height) continue;
-            if (i.kind == "image" && i.style == "model")
+            if (cmd.op == Op::image && i.style == "model")
             {
                 const ModelGeometry* mesh = models.resolve(atlas.device, i.value.c_str(), serial, timeline);
                 if (mesh)
@@ -1011,54 +984,9 @@ struct ScenePainter
             bool focus = !scene.focus.empty() && i.id == scene.focus;
             if (i.kind == "wrapping-fields" && !column.draw(i, window, fonts, atlas, frame, list)) return false;
             const bool paints_focus = i.focus_for.empty() ? focus : i.focus_for == scene.focus;
-            const bool focus_border = paints_focus && scene.keyboard_focus_ring && i.focus_stroke >= 0;
-            const bool pressed_style = i.pressed_fill >= 0 && i.enabled && !scene.pressed.empty() && i.id == scene.pressed;
-            const int fill = pressed_style ? i.pressed_fill : i.fill;
-            if (fill >= 0 || i.stroke >= 0 || focus_border)
-            {
-                Quad q{ .bounds = { i.x, i.y, i.x + i.w, i.y + i.h }, .radius = i.radius, .border = focus_border ? std::max(1.f, i.border) : i.border };
-                if (fill >= 0)
-                {
-                    const float4 c = color(uint32(fill));
-                    q.fill = { c.x * i.fill_opacity, c.y * i.fill_opacity, c.z * i.fill_opacity, i.fill_opacity };
-                }
-                if (i.shadow_sigma>0) {
-                    q.textured = atlasShadow;
-                    q.uv.x = i.shadow_sigma;
-                }
-                else if (i.kind == "band")
-                {
-                    q.textured = atlasBand;
-                    q.uv = {i.band_edges[0], i.band_edges[1], i.band_edges[2], i.band_edges[3]};
-                }
-                else if (i.kind == "arc")
-                {
-                    constexpr float tau = 6.28318530718f;
-                    const float a = i.arc_start * tau, b = i.arc_end * tau;
-                    q.textured = atlasArc;
-                    q.uv = { std::cos(a), std::sin(a), -std::cos(b), -std::sin(b) };
-                    q.radius = i.arc_end - i.arc_start;
-                }
-                else if (i.end_fill >= 0)
-                {
-                    q.textured = atlasSplitFill;
-                    q.uv = color(uint32(i.end_fill));
-                    q.uv.w = i.fill_stop;
-                }
-                if (focus_border)
-                    q.stroke = color(uint32(i.focus_stroke));
-                else if (i.stroke >= 0)
-                {
-                    q.stroke = color(uint32(i.stroke));
-                    if (i.kind == "band") {
-                        const float a = i.band_end_opacity;
-                        q.stroke = {q.stroke.x * a, q.stroke.y * a, q.stroke.z * a, a};
-                    }
-                }
-                else
-                    q.stroke = q.fill;
-                list.add(q);
-            }
+            const goo_display::Tile tile = cmd.resolve(paints_focus && scene.keyboard_focus_ring, !scene.pressed.empty() && i.id == scene.pressed);
+            if (tile.fill.a || tile.stroke.a)
+                list.add(shader_quad(tile));
             if (i.outline) {
                 SceneOutline& o = *i.outline;
                 const float4 unit = {0, 0, 1, 1};
@@ -1075,7 +1003,7 @@ struct ScenePainter
                 }
                 path_quad(o.first, unit, i.x + (side-em)*.5f, i.y + (i.h+em)*.5f, em, o.ink);
             }
-            if (i.kind == "image")
+            if (cmd.op == Op::image)
             {
                 const int page = image_page(atlas, frame, i.value);
                 if (page >= 0)
@@ -1095,30 +1023,22 @@ struct ScenePainter
                     for (const auto& l : i.lines)
                         if (!line(i, l.text, l.x, l.baseline, l.width, false)) return false;
             }
-            else if (i.style == "component-check-mark" && i.kind == "group")
+            else if (cmd.op == Op::check)
             {
                 const float4 c = color(uint32(i.ink));
                 list.add({.bounds = {i.x, i.y, i.x+i.w, i.y+i.h},
                           .fill = {c.x*i.fill_opacity, c.y*i.fill_opacity, c.z*i.fill_opacity, i.fill_opacity},
                           .textured = atlasComponentCheck});
             }
-            else if (i.style == "prepared-choice" && (i.boolean_input() || i.kind == "radio"))
+            else if (cmd.op == Op::choice || cmd.op == Op::range)
             {
-                // The host prepares the indicator, labels and spring samples.
-                // This item supplies native hit testing, focus and keyboard actions.
+                goo_display::Tile parts[3];
+                const int layers = cmd.parts(parts, i.kind == "switch", i.kind == "radio", i.value == "true", i.value == "mixed",
+                                             SDL_atoi(i.value.c_str()), i.value.empty(), i.maximum, i.style == "base" || i.style == "component-slider",
+                                             i.rtl, i.style == "base", i.enabled && i.ink >= 0 ? i.ink : 0x828882);
+                for (int j = 0; j < layers; ++j) list.add(shader_quad(parts[j]));
             }
-            else if (i.style == "base" && (i.boolean_input() || i.kind == "radio"))
-            {
-                const bool sw = i.kind == "switch", radio = i.kind == "radio", checked = i.value == "true";
-                const float h = sw ? 20.f : radio ? 14.f : 16.f, w = sw ? 36.f : h;
-                const float x = i.x, y = i.y + (i.h-h)*.5f;
-                box(list,x,y,w,h,sw ? (checked ? 0x171717 : 0xd4d4d4) : (checked && !radio ? 0x171717 : 0xffffff),0,sw ? 0 : 1,0x171717);
-                if (sw) box(list,x+(checked ? 18.f : 2.f),y+2,16,16,0xffffff,0);
-                else if (radio && checked) box(list,x+4,y+4,6,6,0x171717,0);
-                else if (checked) list.add({.bounds={x+2,y+2,x+w-2,y+h-2},.fill=color(0xffffff),
-                                           .textured=atlasBaseCheckMark});
-                else if (i.value == "mixed") box(list,x+3,y+7,10,2,0x171717,0);
-            }
+            else if (cmd.op == Op::skip) {}
             else if (i.boolean_input() || i.kind == "radio")
             {
                 const bool checked = i.value == "true", sw = i.kind == "switch";
@@ -1145,32 +1065,6 @@ struct ScenePainter
                         return false;
                 }
             }
-            else if (i.maximum && (i.style == "base" || i.style=="component-slider"))
-            {
-                const float thumb = float(foil_input::thumb(SDL_atoi(i.value.c_str()), i.x, i.x + i.w, i.rtl, i.maximum)), mid = i.y + i.h*.5f;
-                const float filled = i.rtl ? i.x + i.w - thumb : thumb - i.x;
-                if (i.style=="component-slider") {
-                    box(list,i.x,mid-3,i.w,6,0xd4d4d4,3);
-                    box(list,i.rtl ? thumb : i.x,mid-3,filled,6,0x171717,3);
-                    box(list,thumb-8,mid-8,16,16,0xffffff,8,1,0x737373);
-                } else {
-                box(list,i.x,mid-1,i.w,2,0xd4d4d4,0);
-                box(list,i.rtl ? thumb : i.x,mid-1,filled,2,0x171717,0);
-                box(list,thumb-7,mid-7,14,14,0xffffff,0,1,0x171717);
-                }
-            }
-            else if (i.maximum)
-            {
-                const float radius = i.thumb_radius();
-                const float left = i.x + radius, right = i.x + i.w - radius, y = i.y + i.h / 2;
-                const float thumb = float(foil_input::thumb(SDL_atoi(i.value.c_str()), left, right, i.rtl, i.maximum));
-                const uint32 ink = i.enabled && i.ink >= 0 ? uint32(i.ink) : 0x828882;
-                const float thickness = std::min(3.f, radius);
-                box(list, left, y - thickness / 2, right - left, thickness, 0xb2b9b2, thickness / 2);
-                box(list, i.rtl ? thumb : left, y - thickness / 2, i.rtl ? right - thumb : thumb - left, thickness, ink, thickness / 2);
-                box(list, thumb - radius, y - radius, 2 * radius, 2 * radius,
-                    i.value.empty() ? 0xffffff : ink, radius, 1, ink);
-            }
             else if (i.multiline()) {
                 if (!document(i,focus)) return false;
             }
@@ -1178,7 +1072,7 @@ struct ScenePainter
             {
                 // A single native input owns the grouped cells and their prepared paint.
             }
-            else if (i.editable())
+            else if (cmd.op == Op::field)
             {
                 float x = i.lines.empty() ? i.x + 8 : i.lines.front().x;
                 float base = i.lines.empty() ? i.y + (i.h + i.size * .72f) / 2 : i.lines.front().baseline;
@@ -1216,7 +1110,7 @@ struct ScenePainter
                             q.textured = atlasSurfaceGlyph;
                             q.fill = pose;
                             q.stroke = info;
-                        } else if (!i.surface_ink && j == first && fill >= 0 && !q.textured) {
+                        } else if (!i.surface_ink && j == first && tile.fill.a && !q.textured) {
                             q.textured = atlasSurfaceBox;
                             q.fill = pose;
                             q.uv = info;

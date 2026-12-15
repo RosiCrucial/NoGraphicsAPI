@@ -36,9 +36,9 @@ struct Quad
     uint32 textured;
 };
 
-#if !defined(PETAFAB_WEBGPU) && !defined(PETAFAB_WEBGL)
 static const uint32 pathBands = 8;
 struct PathCurve { float2 a, b, c; };
+#if !defined(PETAFAB_WEBGPU) && !defined(PETAFAB_WEBGL)
 struct PathBand { PathCurve* curves; uint32 count, padding; };
 
 struct AtlasRoot

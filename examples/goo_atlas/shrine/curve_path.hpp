@@ -1,18 +1,7 @@
 #pragma once
 #include "../atlas_shared.h"
 
-// Contours in local, y-up coordinates. Both TrueType and authored quadratic paths can use this layout.
-struct CurvePath {
-    static constexpr uint32 limit = 512;
-    PathCurve curves[limit];
-    uint32 count = 0;
-
-    bool add(float2 a, float2 b, float2 c) {
-        if (count == limit) return false;
-        curves[count++] = {a, b, c};
-        return true;
-    }
-};
+#include "outline.h"
 
 // Window-owned unit-square outline. The first draw publishes its band range.
 struct SceneOutline {

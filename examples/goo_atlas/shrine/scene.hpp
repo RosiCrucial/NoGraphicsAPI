@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "scene_items.hpp"
+#include "text.h"
 
 namespace goo_scene {
     #include "scene_document.hpp"
@@ -64,7 +65,11 @@ namespace goo_scene {
         int width = 0, height = 0, background = 0xffffff;
         float pixel_density = 0, refresh_hz = 0;
         bool keyboard_focus_ring = false;
-        std::string focus, pressed, preedit, armed_space, hover, modal_origin, reported_input;
+        int phase = 0;
+        SDL_MouseID pointer_device = 0;
+        float last_x = 0, last_y = 0;
+        decltype(ScrollPane::id) pan_x, pan_y;
+        std::string focus, pressed, pressed_kind, preedit, armed_space, hover, modal_origin, reported_input;
         std::vector<std::string> window_keys;
         std::string picked_paint;
         bool observes_input_focus = false, observes_editor = false;
@@ -327,6 +332,7 @@ namespace goo_scene {
         std::optional<Json> edge_motion;
         std::optional<LocalSelection> preview;
         std::vector<Item> items;
+        goo_display::List display;
         std::vector<ScrollPane> panes;
         // A virtualized editor keeps its input target, selection and local value while unmounted.
         // Only one control owns keyboard focus. Other draft values live in the pane's draft batch.
@@ -576,26 +582,37 @@ namespace goo_scene {
             if (modal && !was_modal) modal_origin = focus;
             panes = std::move(next_panes);
             items = std::move(decoded);
-            if (modal && (!focused() || !focused()->modal))
-            {
-                for (const Item& item : items)
-                    if (item.modal && item.tab_entry && item.focusable()) { focus_on(&item); break; }
+            compile_display();
+            using Action = foil_input::Command;
+            Item *target = nullptr, *origin = nullptr, *first = nullptr;
+            const decltype(focus)* explicit_focus = body.contains("focusTarget") ? body["focusTarget"].get_ptr<const decltype(focus)*>() : nullptr;
+            bool captured = false;
+            if (modal || was_modal || explicit_focus || phase) {
+                for (Item& item : items) {
+                    if (phase && item.id == pressed && item.enabled && item.kind == pressed_kind &&
+                        foil_input::scope(modal, item.modal, item.interaction == "dismiss")) captured = true;
+                    if (!item.focusable() || !foil_input::scope(modal, item.modal, false)) continue;
+                    if (!first && modal && candidate(item, nullptr)) first = &item;
+                    if (explicit_focus && item.id == *explicit_focus) target = &item;
+                    if (was_modal && !modal && item.id == modal_origin) origin = &item;
+                }
             }
-            else if (!modal && was_modal)
-            {
-                for (const Item& item : items)
-                    if (item.id == modal_origin && item.focusable()) { focus_on(&item); break; }
-                modal_origin.clear();
+            const Item* current = focused();
+            const ScrollPane* horizontal = phase && !pan_x.empty() ? find_pane(pan_x) : nullptr;
+            const ScrollPane* vertical = phase && !pan_y.empty() ? find_pane(pan_y) : nullptr;
+            const bool pane_live = (horizontal && (!modal || horizontal->modal)) || (vertical && (!modal || vertical->modal));
+            const foil_input::Transition view = foil_input::step(int(foil_input::Event::project), phase, captured,
+                explicit_focus != nullptr, target != nullptr, was_modal && !modal, origin != nullptr, current && (!modal || current->modal), modal, pane_live);
+            phase = int(view.phase);
+            if (!phase) pressed.clear();
+            switch (Action(int(view.action))) {
+                case Action::target: focus_on(target); break;
+                case Action::restore: focus_on(origin); break;
+                case Action::first: focus_on(first); break;
+                case Action::clear: if (!focus.empty()) focus_on(nullptr); break;
+                default: break;
             }
-            if (body.contains("focusTarget") && body["focusTarget"].is_string())
-            {
-                const auto& target = body["focusTarget"].get_ref<const std::string&>();
-                if (target.empty() && !modal)
-                    focus_on(nullptr);
-                else
-                    for (const Item& item : items)
-                        if (item.id == target && item.focusable() && (!modal || item.modal)) { focus_on(&item); break; }
-            }
+            if (!modal) modal_origin.clear();
             if (const Item* item=focused(); item && item->selection_version &&
                 (requested_editor!=item->id || requested_version!=item->selection_version)) {
                 requested_editor=item->id; requested_version=item->selection_version;
@@ -711,28 +728,16 @@ namespace goo_scene {
 #endif
             }
         }
-        bool tab_stop(const Item& item) const
-        {
-            if (!item.tab_entry || item.kind == "combo-option") return false;
-            if (item.kind != "radio" || item.value == "true") return true;
-            const Item* first = nullptr;
-            for (const Item& peer : items)
-                if (peer.kind == "radio" && peer.group == item.group && peer.focusable())
-                {
-                    if (peer.value == "true") return false;
-                    if (!first) first = &peer;
-                }
-            return first == &item;
-        }
 
         bool move_radio(Item& item, int direction)
         {
             int pos = int(&item - items.data()), count = int(items.size());
             for (int n = 0; n < count; ++n)
             {
-                pos = (pos + direction + count) % count;
+                pos = int(foil_input::cycle(pos,direction < 0,count));
                 Item& peer = items[pos];
                 if (peer.kind != "radio" || peer.group != item.group || !peer.focusable()) continue;
+                if (!foil_input::scope(modal, peer.modal, false)) continue;
                 focus_on(&peer);
                 return peer.value == "true" || request({{"type", "activate"}, {"id", peer.id}});
             }
@@ -744,6 +749,14 @@ namespace goo_scene {
             return request({{"type", "combo"}, {"id", item.id}, {"action", action}});
         }
 
+        bool candidate(const Item& next, const Item* current) const
+        {
+            const bool same = current && !current->tab_entry && !current->group.empty() && next.kind == current->kind && next.group == current->group;
+            const Rect visible = next.clip ? next.clip->intersect({next.x,next.y,next.w,next.h}) : Rect{0,0,1,1};
+            return foil_input::candidate(next.focusable(), next.tab_entry, next.kind == "combo-option", modal, next.modal,
+                                         visible.w && visible.h, same);
+        }
+
         bool tab(bool backwards, bool members = false)
         {
             int count = int(items.size());
@@ -751,14 +764,9 @@ namespace goo_scene {
             const Item* current = focused();
             if (current && !parked) index = int(current - items.data());
             for (int n = 0; n < count; ++n) {
-                index = (index + (backwards ? count - 1 : 1)) % count;
+                index = int(foil_input::cycle(index,backwards,count));
                 const Item& next = items[index];
-                if (!next.focusable() || (modal && !next.modal) || (members && next.kind != "member") || !tab_stop(next)) continue;
-                if (current && !current->tab_entry && !current->group.empty() && next.kind == current->kind && next.group == current->group) continue;
-                if (next.clip) {
-                    Rect visible = next.clip->intersect({next.x, next.y, next.w, next.h});
-                    if (!visible.w || !visible.h) continue;
-                }
+                if ((members && next.kind != "member") || !candidate(next, current)) continue;
                 const bool notify = next.notify_tab_focus && focus != next.id;
                 focus_on(&next);
                 return !notify || request({{"type", "focus"}, {"id", next.id}});
@@ -892,13 +900,31 @@ namespace goo_scene {
             return input_changed(i);
         }
 
+        void compile_display()
+        {
+            display.begin(width, height, int(items.size()));
+            for (int index = 0; index < int(items.size()); ++index)
+            {
+                const Item& i = items[index];
+                const bool key = i.boolean_input() || i.kind == "radio";
+                const bool target = (i.focusable() || i.observe_hover || i.interaction == "hover") &&
+                                    foil_input::scope(modal, i.modal, i.interaction == "dismiss");
+                const int op = i.paint_op >= 0 ? i.paint_op : int(foil_input::displayOp(i.kind == "image", i.style == "component-check-mark" && i.kind == "group",
+                    key && i.style == "prepared-choice", key && i.style == "base", i.maximum > 0, i.editable() && !i.otp_cells));
+                goo_display::Command* c = display.add(index, goo_display::Op(op), {i.x,i.y,i.w,i.h}, i.clip.value_or(display.viewport),
+                                      i.shadow_sigma, target, i.kind == "arc", i.arc_start, i.arc_end, i.border);
+                if (!c) continue;
+                const unsigned brush = i.paint_brush >= 0 ? unsigned(i.paint_brush)
+                    : unsigned(foil_input::brush(i.shadow_sigma > 0, i.kind == "band", i.kind == "arc", i.end_fill >= 0));
+                c->background(i.fill, i.stroke, i.focus_stroke, i.enabled ? i.pressed_fill : -1, i.end_fill, i.fill_opacity,
+                              i.band_end_opacity, i.fill_stop, i.radius, i.border, i.shadow_sigma, brush, i.arc_start, i.arc_end, i.band_edges);
+            }
+        }
+
         Item* hit(float x, float y)
         {
-            for (auto it = items.rbegin(); it != items.rend(); ++it)
-                if ((it->focusable() || it->observe_hover || it->interaction == "hover") && (!modal || it->modal || it->interaction == "dismiss") && (!it->clip || it->clip->contains(x, y)) &&
-                    it->hit_bounds(x, y))
-                    return &*it;
-            return nullptr;
+            const int index = display.pick(x, y);
+            return index < 0 ? nullptr : &items[index];
         }
 
         // Only batch vertical notches with the same input source and hit point. Stop as
@@ -936,7 +962,7 @@ namespace goo_scene {
 
         size_t adjacent_grapheme(const Item& item,size_t byte,bool forward) const {
 #ifdef GOO_BIDI
-            if (item.shaped_text) {
+            if (item.should_shape(item.value.data(),item.value.size())) {
                 utf8proc_int32_t prior=0,cp=0,state=0;
                 size_t last=0;
                 for (size_t at=0;at<item.value.size();) {
@@ -956,7 +982,7 @@ namespace goo_scene {
         }
         size_t visual_step(const Item& item,bool right,bool collapse) {
             const auto it=input_stops.find(item.id);
-            if (!item.shaped_text || it==input_stops.end())
+            if (!item.should_shape(item.value.data(),item.value.size()) || it==input_stops.end())
                 return collapse ? (right ? std::max(anchor,caret) : std::min(anchor,caret)) : adjacent_grapheme(item,caret,right);
             const auto& stops=it->second;
             auto from=stops.end();
@@ -981,6 +1007,13 @@ namespace goo_scene {
             }
             return caret;
         }
+        const Item* dismissal() const
+        {
+            for (size_t i = items.size(); i; --i)
+                if (items[i-1].enabled && items[i-1].interaction == "dismiss") return &items[i-1];
+            return nullptr;
+        }
+
         void point_caret(const Item& i, float x, float y, bool extend)
         {
             if (i.kind == "otp-input") {
@@ -995,7 +1028,7 @@ namespace goo_scene {
                 for (const auto& span:i.annotations) if (span.token && caret>size_t(span.begin) && caret<size_t(span.end)) {
                     caret=(2*caret<size_t(span.begin+span.end)) ? size_t(span.begin) : size_t(span.end); break;
                 }
-                if (!extend) anchor=caret;
+                anchor = size_t(foil_input::anchor(anchor, caret, extend));
                 doc->desired_x=-1;
                 return;
             }
@@ -1009,10 +1042,9 @@ namespace goo_scene {
                 if (foil_input::before(x, it->second[mid].second, it->second[mid+1].second)) hi = mid;
                 else lo = mid + 1;
             }
-            if (i.shaped_text) caret_affinity = it->second[lo].second;
+            if (i.should_shape(i.value.data(),i.value.size())) caret_affinity = it->second[lo].second;
             caret = SDL_min(i.value.size(), it->second[lo].first);
-            if (!extend)
-                anchor = caret;
+            anchor = size_t(foil_input::anchor(anchor, caret, extend));
         }
 
         bool inside_preview(const Item& item, float x, float y) const
@@ -1135,10 +1167,14 @@ namespace goo_scene {
 
         bool primary_action(Item& i)
         {
-            if (i.kind=="combobox") return combo_action(i,"open");
-            if (i.kind=="radio" && i.value=="true") return true;
-            if (i.boolean_input()) return set_input(i,i.value=="true" ? "false" : "true");
-            return request({{"type","activate"},{"id",i.id}});
+            switch (int(foil_input::press(i.interaction=="dismiss",i.kind=="combobox",i.direct,i.boolean_input(),i.kind=="radio",i.value=="true"))) {
+            case 0: return true;
+            case 2: return combo_action(i,"open");
+            case 3: return set_input(i,"true");
+            case 4: return set_input(i,"false");
+            case 5: return request({{"type","dismiss"},{"id",i.id},{"focus",focus}});
+            default: return request({{"type","activate"},{"id",i.id}});
+            }
         }
 
         bool operate(Command cmd)
@@ -1191,6 +1227,8 @@ namespace goo_scene {
             if (live_channel && e.type==live_wake) return handle_accessibility(redraw);
             if (e.type==SDL_EVENT_WINDOW_FOCUS_LOST || e.type==SDL_EVENT_WINDOW_FOCUS_GAINED) sync_accessibility();
 #endif
+            using Action = foil_input::Command;
+            using Event = foil_input::Event;
             if (preview && (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_KEY_DOWN ||
                             e.type == SDL_EVENT_MOUSE_WHEEL || e.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
                             e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE))
@@ -1217,7 +1255,7 @@ namespace goo_scene {
             {
                 // Dual-axis native lists publish a second scroll pane over the same bounds.
                 // Lock a diagonal gesture to its dominant axis, as the upstream list does.
-                if (std::isfinite(e.wheel.x) && e.wheel.x && std::abs(e.wheel.x) > std::abs(e.wheel.y)) {
+                if (std::isfinite(e.wheel.x) && e.wheel.x && foil_input::wheelAxis(SDL_fabsf(e.wheel.x), SDL_fabsf(e.wheel.y), false)) {
                     if (Item* hit_item=hit(e.wheel.mouse_x,e.wheel.mouse_y); hit_item && hit_item->document_no_wrap) {
                         if (DocumentLayout* doc=documents.find(hit_item->id.c_str()); doc && doc->max_horizontal>0) {
                             float dx=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.x : e.wheel.x;
@@ -1276,27 +1314,43 @@ namespace goo_scene {
             }
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT)
             {
-                auto* i = hit(e.button.x, e.button.y);
+                if (phase) {
+                    // A fresh press from the same SDL device implies a missing release.
+                    // Retire that contact without ever activating the old target.
+                    const foil_input::Transition lost = foil_input::step(int(Event::release), phase, pointer_device == e.button.which, true);
+                    if (lost.phase) return true;
+                    phase = int(lost.phase);
+                    pressed.clear();
+                    preview_armed = false;
+                }
+                Item* i = hit(e.button.x, e.button.y);
                 Item* active = focused();
-                if (active && active->kind == "combobox" && active->expanded && i != active)
-                {
-                    if (i && i->kind == "combo-option" && i->group == active->id)
-                    {
-                        pressed = i->id;
-                        return true;
+                pointer_device = e.button.which;
+                pan_x.clear();
+                pan_y.clear();
+                foil_input::Transition edge{};
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    if (pointer_device == SDL_TOUCH_MOUSEID) {
+                        for (const ScrollPane& pane : panes) {
+                            if (pane.maximum && foil_input::scope(modal,pane.modal,false) && pane.rect.contains(e.button.x,e.button.y))
+                                (pane.horizontal ? pan_x : pan_y) = pane.id;
+                        }
                     }
-                    if (!combo_action(*active, "dismiss")) return false;
+                    const bool keep = i && (i->kind == "combo-option" || i->interaction == "dismiss" ||
+                        i->interaction == "modal-padding" || (app_menu_enabled && i->interaction == "app-menu"));
+                    edge = foil_input::step(int(foil_input::Event::down), phase,
+                        i != nullptr, i && i->interaction == "drag", i && i->text_selection, i && i->maximum, i && i->editable(),
+                        !pan_x.empty() || !pan_y.empty(), keep,
+                        active && active->kind == "combobox" && active->expanded && active != i && (!i || i->group != active->id));
+                    if (!edge.close) break;
+                    if (attempt || !combo_action(*active, "dismiss")) return false;
+                    // Synchronous dispatch replaced the item bank. Resolve the press again.
                     i = hit(e.button.x, e.button.y);
+                    active = focused();
+                    pan_x.clear();
+                    pan_y.clear();
                 }
-                if (modal && (!i || !i->modal) && (!i || i->interaction != "dismiss")) return true;
-                // Clicking modal chrome can close the overlay on release. A press in
-                // the chrome does not take keyboard focus away from its controls.
-                if (modal && i && !i->tab_entry &&
-                    ((i->interaction == "dismiss" && !i->modal) || i->interaction == "modal-padding"))
-                {
-                    pressed = i->id;
-                    return true;
-                }
+                if (!i && modal && pan_x.empty() && pan_y.empty()) return true;
                 if (i && i->styled_editor && !i->folds.empty()) {
                     const float gutter=i->gutter_right ? i->x+i->w-55 : i->x;
                     if (e.button.x>=gutter && e.button.x<gutter+16) {
@@ -1313,20 +1367,21 @@ namespace goo_scene {
                         }
                     }
                 }
-                if (app_menu_enabled && i && i->interaction=="app-menu") {
-                    save_app_menu_focus();
-                    pressed=i->id;
-                    return true;
-                }
-                bool extend = i && i->id == focus && (SDL_GetModState() & SDL_KMOD_SHIFT);
-                focus_on(i);
-                pressed = focus;
-                if (i && i->interaction == "drag")
+                if (app_menu_enabled && i && i->interaction=="app-menu") save_app_menu_focus();
+                const bool extend = i && i->id == focus && (SDL_GetModState() & SDL_KMOD_SHIFT);
+                if (edge.focus) focus_on(i);
+                phase = int(edge.phase);
+                last_x = pointer_x = e.button.x;
+                last_y = pointer_y = e.button.y;
+                if (!i) { redraw = true; return true; }
+                pressed = i->id;
+                pressed_kind = i->kind;
+                const Action op = Action(int(edge.action));
+                if (op == Action::drag || op == Action::read)
                 {
-                    pointer_x = e.button.x; pointer_y = e.button.y;
                     drag_left = i->x; drag_top = i->y;
                     redraw = true;
-                    const bool reading = i->text_selection;
+                    const bool reading = op == Action::read;
                     Json begin = {{"type","drag"},{"id",i->id},{"phase","begin"},{"x",e.button.x-drag_left},
                                   {"y",e.button.y-drag_top},{"dx",0},{"dy",0}};
                     if (reading) begin["selectionPreviewVersion"] = 1;
@@ -1335,32 +1390,54 @@ namespace goo_scene {
                     preview_armed = reading && active && active->id == pressed && active->selection_line;
                     return true;
                 }
-                if (i && i->maximum)
+                if (op == Action::slide)
                 {
                     redraw = true;
                     return set_input(*i, std::to_string(i->slider_position(e.button.x)));
                 }
-                if (i && i->editable()) {
-                    if (!i->annotations.empty()) { pointer_x=e.button.x; pointer_y=e.button.y; }
+                if (op == Action::select) {
                     point_caret(*i, e.button.x, e.button.y, extend);
                 }
                 redraw = true;
             }
             else if (e.type == SDL_EVENT_MOUSE_MOTION && (e.motion.state & SDL_BUTTON_LMASK))
             {
-                if (Item* i = focused(); i && i->interaction == "drag" && i->id == pressed)
+                Item* i = focused();
+                const foil_input::Transition edge = foil_input::step(int(foil_input::Event::motion), phase,
+                    e.motion.which == pointer_device, SDL_fabsf(e.motion.x-pointer_x), SDL_fabsf(e.motion.y-pointer_y),
+                    !pan_y.empty(), !pan_x.empty(), e.motion.which == SDL_TOUCH_MOUSEID);
+                phase = int(edge.phase);
+                const Action op = Action(int(edge.action));
+                if (op == Action::horizontal || op == Action::vertical) {
+                    redraw |= !pressed.empty();
+                    pressed.clear();
+                    const bool horizontal = op == Action::horizontal;
+                    const double delta = horizontal ? last_x-e.motion.x : last_y-e.motion.y;
+                    last_x = e.motion.x;
+                    last_y = e.motion.y;
+                    ScrollPane* pane = find_pane(horizontal ? pan_x : pan_y);
+                    while (pane && (!modal || pane->modal)) {
+                        const double position = pane->offset + pane->remainder;
+                        const double target = SDL_clamp(position + delta, 0.0, double(pane->maximum));
+                        if (target != position && pane->horizontal == horizontal) return scroll_to(*pane, target, redraw);
+                        pane = pane->parent >= 0 ? &panes[pane->parent] : nullptr;
+                    }
+                    return true;
+                }
+                if (!i || i->id != pressed) return true;
+                if (op == Action::drag || op == Action::read)
                 {
                     if (preview_move(*i,e.motion.x,e.motion.y,redraw)) return true;
                     return drag_event(*i,"move",e.motion.x,e.motion.y,&redraw);
                 }
-                if (auto* i = focused(); i && i->maximum && i->id == pressed)
+                if (op == Action::slide)
                 {
                     const std::string value = std::to_string(i->slider_position(e.motion.x));
                     if (i->value == value || inputs_locked) return true;
                     redraw = true;
                     return set_input(*i, value);
                 }
-                if (const auto* i = focused(); i && i->editable() && i->id == pressed)
+                if (op == Action::select)
                 {
                     const auto previous_caret = caret, previous_anchor = anchor;
                     point_caret(*i, e.motion.x, e.motion.y, true);
@@ -1374,10 +1451,14 @@ namespace goo_scene {
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT)
             {
                 Item* i = hit(e.button.x, e.button.y);
-                bool invoke = i && i->action && !i->editable() && !i->maximum && i->id == pressed;
-                auto* dragged = focused();
-                bool finish_slider = dragged && dragged->maximum && dragged->id == pressed;
-                bool finish_drag = dragged && dragged->interaction == "drag" && dragged->id == pressed;
+                Item* dragged = focused();
+                const bool inside = i && i->action && i->id == pressed;
+                const foil_input::Transition edge = foil_input::step(int(Event::release), phase, e.button.which == pointer_device, false, inside,
+                    pointer_x != e.button.x || pointer_y != e.button.y);
+                if (!phase || edge.phase) return true;
+                const Action finish = Action(int(edge.action));
+                phase = int(edge.phase);
+                if (!dragged || dragged->id != pressed) dragged = nullptr;
                 pressed.clear();
                 redraw = true;
                 if (i && i==dragged && i->editing_model && !i->annotations.empty() && anchor==caret &&
@@ -1391,10 +1472,11 @@ namespace goo_scene {
                             return request({{"type","activate-token"},{"id",i->id},{"begin",span.begin}});
                     }
                 }
-                if (finish_drag) return drag_event(*dragged,"end",e.button.x,e.button.y);
-                if (finish_slider)
+                if (dragged && finish == Action::complete) return drag_event(*dragged,"end",e.button.x,e.button.y);
+                if (dragged && finish == Action::slide)
                     return set_input(*dragged, std::to_string(dragged->slider_position(e.button.x)));
-                if (invoke) return primary_action(*i);
+                if (dragged && finish == Action::select) point_caret(*dragged, e.button.x, e.button.y, true);
+                if (i && finish == Action::activate) return primary_action(*i);
             }
             else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_RIGHT)
             {
@@ -1423,11 +1505,13 @@ namespace goo_scene {
                 preedit.clear();
                 redraw = true;
                 Item* active = focused();
-                if (active && active->kind == "combobox" && active->expanded) return combo_action(*active, "dismiss");
-                if (modal)
-                    for (const Item& item : items)
-                        if (item.dismiss_on_blur && item.interaction == "dismiss")
-                            return request({{"type","dismiss"},{"id",item.id},{"focus",focus}});
+                const Item* last = dismissal();
+                const foil_input::Transition edge = foil_input::step(int(Event::blur), phase,
+                    active && active->kind == "combobox" && active->expanded, last && last->dismiss_on_blur);
+                phase = int(edge.phase);
+                const Action command = Action(int(edge.action));
+                if (command == Action::closeCombo) return combo_action(*active, "dismiss");
+                if (command == Action::dismiss) return request({{"type","dismiss"},{"id",last->id},{"focus",focus}});
             }
             else if (e.type == SDL_EVENT_TEXT_EDITING)
             {
@@ -1445,48 +1529,34 @@ namespace goo_scene {
                     return replace_selection(*i, e.text.text);
                 }
             }
-            else if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_SPACE || e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER))
+            else if (e.type == SDL_EVENT_KEY_UP && !armed_space.empty())
             {
-                auto* i = focused();
-                if (armed_key != e.key.key) return true;
-                const bool toggle = i && i->boolean_input() && i->id == armed_space;
-                armed_space.clear();
-                if (toggle)
-                {
+                Item* i = focused();
+                const bool match = armed_key == e.key.key;
+                const foil_input::Transition edge = foil_input::step(int(Event::keyUp), phase, match,
+                    i && i->boolean_input() && i->id == armed_space, !preedit.empty());
+                if (match) armed_space.clear();
+                if (Action(int(edge.action)) == Action::activate) {
                     redraw = true;
-                    return set_input(*i, i->value == "true" ? "false" : "true");
+                    return primary_action(*i);
                 }
             }
             else if (e.type == SDL_EVENT_KEY_DOWN)
             {
                 auto* i = focused();
                 auto key = e.key.key;
-                // Typing and moving a caret in a pointer-focused editor keep its pointer styling.
-                const bool navigates_control = i && !i->editable() &&
-                    (key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP || key == SDLK_DOWN ||
-                     key == SDLK_SPACE || key == SDLK_RETURN || key == SDLK_KP_ENTER ||
-                     key == SDLK_HOME || key == SDLK_END || key == SDLK_PAGEUP || key == SDLK_PAGEDOWN);
-                if (!keyboard_focus_ring && (key == SDLK_TAB || key == SDLK_F10 || navigates_control)) {
-                    keyboard_focus_ring = true;
-                    redraw = true;
-                }
+                std::string chord;
+                bool shortcut = false;
                 bool shift = e.key.mod & SDL_KMOD_SHIFT, ctrl = e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI);
                 if (!window_keys.empty() && key>=SDLK_A && key<=SDLK_Z && (ctrl || (e.key.mod & SDL_KMOD_ALT))) {
-                    std::string chord;
                     if (e.key.mod&SDL_KMOD_GUI) chord+="Cmd+";
                     if (e.key.mod&SDL_KMOD_CTRL) chord+="Ctrl+";
                     if (e.key.mod&SDL_KMOD_ALT) chord+="Alt+";
                     if (shift) chord+="Shift+";
                     chord+=char('A'+key-SDLK_A);
-                    if (std::find(window_keys.begin(),window_keys.end(),chord)!=window_keys.end()) {
-                        if (e.key.repeat) return true;
-                        redraw=true;
-                        return request({{"type","window-key"},{"key",chord},{"focus",focus}});
-                    }
+                    shortcut = std::find(window_keys.begin(),window_keys.end(),chord) != window_keys.end();
                 }
-                if (!preedit.empty())
-                    return true;
-                if (app_menu_enabled && !e.key.repeat && (!modal || focus.rfind("app-menu/",0)==0)) {
+                if (preedit.empty() && !shortcut && app_menu_enabled && !e.key.repeat && (!modal || focus.rfind("app-menu/",0)==0)) {
                     const bool alt=e.key.mod&SDL_KMOD_ALT;
                     const char* menu=key==SDLK_F10 || (alt && key==SDLK_A) ? "app" :
                         alt && key==SDLK_E ? "edit" : alt && key==SDLK_G ? "go" : alt && key==SDLK_H ? "help" :
@@ -1494,7 +1564,7 @@ namespace goo_scene {
                         ctrl && key==SDLK_O ? "routes" : nullptr;
                     if (menu) { save_app_menu_focus();redraw=true;return request({{"type","appMenu"},{"id","app-menu/open/"+std::string(menu)}}); }
                 }
-                if (i && i->document_count && ctrl && (key==SDLK_C || key==SDLK_X)) {
+                if (preedit.empty() && !shortcut && i && i->document_count && ctrl && (key==SDLK_C || key==SDLK_X)) {
                     const std::string id=i->id;
                     std::string copied;
                     do {
@@ -1508,14 +1578,11 @@ namespace goo_scene {
                     if (!copied.empty()) SDL_SetClipboardText(copied.c_str());
                     redraw=true;return true;
                 }
-                // An inner control can consume Escape before the surrounding popup.
-                const bool child_escape = i && std::find(i->host_keys.begin(), i->host_keys.end(), "Escape") != i->host_keys.end();
-                if (key == SDLK_ESCAPE && !child_escape)
-                    for (const Item& item : items)
-                        if (item.interaction == "dismiss") { redraw = true; return request({{"type","dismiss"},{"id",item.id},{"focus",focus}}); }
+                bool bound = false;
+                char shortcut_name[2]{};
+                const char* name = nullptr;
                 if (i && (i->keys || !i->host_keys.empty() || i->interaction == "key" || i->interaction == "drag"))
                 {
-                    const char* name = nullptr;
                     switch (key)
                     {
                     case SDLK_UP: name="Up"; break;
@@ -1548,36 +1615,62 @@ namespace goo_scene {
                         break;
                     case SDLK_Z: if (ctrl) name=shift ? "Ctrl+Shift+Z" : "Ctrl+Z"; break;
                     }
-                    char shortcut_name[2]{};
                     if (!name && !ctrl && !shift && !(e.key.mod & SDL_KMOD_ALT) && !i->editable() && !i->host_keys.empty()) {
                         if (key>=SDLK_A && key<=SDLK_Z) shortcut_name[0]=char('A'+key-SDLK_A);
                         if (key>=SDLK_0 && key<=SDLK_9) shortcut_name[0]=char('0'+key-SDLK_0);
                         if (shortcut_name[0]) name=shortcut_name;
                     }
-                    if (name && (i->host_keys.empty() || std::find(i->host_keys.begin(), i->host_keys.end(), name) != i->host_keys.end()))
-                    {
+                    bound = name && (i->host_keys.empty() ? key != SDLK_ESCAPE || !dismissal() :
+                        std::find(i->host_keys.begin(), i->host_keys.end(), name) != i->host_keys.end());
+                }
+                using Command = foil_input::Command;
+                constexpr SDL_Keycode keys[] = {SDLK_LEFT, SDLK_RIGHT, SDLK_UP, SDLK_DOWN, SDLK_PAGEUP, SDLK_PAGEDOWN,
+                                                SDLK_HOME, SDLK_END, SDLK_RETURN, SDLK_SPACE, SDLK_ESCAPE, SDLK_TAB, SDLK_F10};
+                static_assert(SDL_arraysize(keys) == foil_input::Other);
+                int code = 0;
+                while (code < foil_input::Other && keys[code] != (key == SDLK_KP_ENTER ? SDLK_RETURN : key)) ++code;
+                const foil_input::Transition edge = foil_input::step(int(foil_input::Event::key), phase, code, bound, shift,
+                    ctrl || (e.key.mod & SDL_KMOD_ALT), !preedit.empty(), i && i->kind == "radio", i && i->kind == "combobox",
+                    i && i->maximum, i && i->editable(), i && i->multiline(), i && i->action, e.key.repeat, shortcut, i && i->boolean_input());
+                const Command command = Command(int(edge.action));
+                if (edge.focus && !keyboard_focus_ring) {
+                    keyboard_focus_ring = true;
+                    redraw = true;
+                }
+                if (!preedit.empty() || command == Command::consume) return true;
+                if (command == Command::window) {
+                    redraw = true;
+                    return request({{"type","window-key"},{"key",chord},{"focus",focus}});
+                }
+                if (command == Command::binding) {
+                    redraw = true;
+                    return request({{"type","key"},{"id",i->id},{"key",name},{"shift",shift},{"ctrl",ctrl}});
+                }
+                if (command == Command::dismiss) {
+                    if (const Item* last = dismissal()) {
                         redraw = true;
-                        return request({{"type","key"},{"id",i->id},{"key",name},{"shift",shift},{"ctrl",ctrl}});
+                        return request({{"type","dismiss"},{"id",last->id},{"focus",focus}});
                     }
+                    return true;
                 }
                 if (i && i->multiline()) {
                     DocumentLayout* doc=documents.find(i->id.c_str());
                     if (doc && doc->count) {
                         int row=doc->row_for(int(caret));
-                        if (key==SDLK_UP || key==SDLK_DOWN || key==SDLK_PAGEUP || key==SDLK_PAGEDOWN) {
-                            if (doc->desired_x<0) doc->desired_x=doc->pos_x(row,int(caret));
+                        if ((command == Command::move && code < foil_input::PageUp) || key==SDLK_PAGEUP || key==SDLK_PAGEDOWN) {
+                            if (doc->desired_x<0) doc->desired_x=doc->column(row,int(caret));
                             int step=key==SDLK_UP || key==SDLK_DOWN ? 1 : doc->visible;
                             int target=SDL_clamp(row+(key==SDLK_UP || key==SDLK_PAGEUP ? -step : step),0,doc->count-1);
                             caret=doc->nearest(target,doc->desired_x);
-                            if (!shift) anchor=caret;
+                            anchor = size_t(foil_input::anchor(anchor, caret, shift));
                             doc->last_caret=-1;
                             redraw=true;
                             return true;
                         }
                         doc->desired_x=-1;
-                        if (!ctrl && (key==SDLK_HOME || key==SDLK_END)) {
+                        if (!ctrl && command == Command::move && code >= foil_input::Home) {
                             caret=key==SDLK_HOME ? doc->rows[row] : doc->end(row);
-                            if (!shift) anchor=caret;
+                            anchor = size_t(foil_input::anchor(anchor, caret, shift));
                             doc->last_caret=-1;
                             redraw=true;
                             return true;
@@ -1588,18 +1681,18 @@ namespace goo_scene {
                         return replace_selection(*i,"\n");
                     }
                 }
-                if ((!i || !i->maximum) && (key == SDLK_PAGEUP || key == SDLK_PAGEDOWN))
+                if (command == Command::previous || command == Command::next)
                 {
                     auto* pane = i ? find_pane(i->pane) : (panes.size() == 1 ? &panes.front() : nullptr);
                     if (pane)
-                        return scroll_to(*pane, SDL_clamp(pane->offset + pane->remainder + (key == SDLK_PAGEUP ? -pane->rect.h : pane->rect.h),
+                        return scroll_to(*pane, SDL_clamp(pane->offset + pane->remainder + (command == Command::previous ? -pane->rect.h : pane->rect.h),
                             0.0, double(pane->maximum)), redraw);
                 }
                 // A textbox receives printable key-down before the committed text.
                 // Leave the frame available for the SDL_TEXT_INPUT that changes it.
                 if (!i || !i->editable() || key == SDLK_TAB)
                     redraw = true;
-                if (key == SDLK_TAB)
+                if (command == Command::tab)
                 {
                     if (i && i->kind == "combobox" && i->expanded && !combo_action(*i, "dismiss")) return false;
                     return tab(shift);
@@ -1607,43 +1700,37 @@ namespace goo_scene {
                 else if (i && i->kind == "radio")
                 {
                     if (e.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) return true;
-                    if (key == SDLK_UP || key == SDLK_DOWN || key == SDLK_LEFT || key == SDLK_RIGHT)
-                        return move_radio(*i, key == SDLK_UP || key == (i->rtl ? SDLK_RIGHT : SDLK_LEFT) ? -1 : 1);
-                    if ((key == SDLK_SPACE || key == SDLK_RETURN) && i->value != "true" && !e.key.repeat)
+                    if (command == Command::radio) return move_radio(*i, foil_input::direction(code,i->rtl) ? 1 : -1);
+                    if (command == Command::activate && i->value != "true")
                         return request({{"type", "activate"}, {"id", i->id}});
                 }
-                else if (i && i->kind == "combobox" && (key == SDLK_UP || key == SDLK_DOWN ||
-                         key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_ESCAPE))
+                else if (command == Command::combo)
                 {
                     redraw = true;
-                    if (key == SDLK_ESCAPE) return !i->expanded || combo_action(*i, "dismiss");
-                    if (!i->expanded) return combo_action(*i, "open");
-                    return combo_action(*i, key == SDLK_UP ? "previous" : key == SDLK_DOWN ? "next" : "confirm");
+                    const char* commands[] = {"", "open", "previous", "next", "confirm", "dismiss"};
+                    const int choice = code == foil_input::Up ? 0 : code == foil_input::Down ? 1 : code == foil_input::Escape ? 3 : 2;
+                    const int action = int(foil_input::combo(choice, i->expanded));
+                    return !action || combo_action(*i, commands[action]);
                 }
-                else if (i && i->boolean_input())
+                else if (command == Command::arm)
                 {
-                    if ((key == SDLK_SPACE || (i->kind == "checkbox" && (key == SDLK_RETURN || key == SDLK_KP_ENTER))) && !e.key.repeat)
-                    {
-                        armed_space = i->id;
-                        armed_key = key;
-                    }
+                    armed_space = i->id;
+                    armed_key = key;
                     return true;
                 }
                 else if (i && i->maximum)
                 {
                     if (key == SDLK_BACKSPACE || key == SDLK_DELETE) return set_input(*i, "");
-                    constexpr SDL_Keycode keys[] = {SDLK_LEFT, SDLK_RIGHT, SDLK_UP, SDLK_DOWN, SDLK_PAGEUP, SDLK_PAGEDOWN, SDLK_HOME, SDLK_END};
-                    for (int k = 0; k < int(SDL_arraysize(keys)); ++k)
-                        if (key == keys[k]) {
-                            char value[16];
-                            SDL_snprintf(value, sizeof(value), "%d", int(foil_input::adjust(k, SDL_atoi(i->value.c_str()), i->rtl, i->maximum)));
-                            return set_input(*i, value);
-                        }
+                    if (command == Command::adjust) {
+                        char value[16];
+                        SDL_snprintf(value, sizeof(value), "%d", int(foil_input::adjust(code, SDL_atoi(i->value.c_str()), i->rtl, i->maximum)));
+                        return set_input(*i, value);
+                    }
                     return true;
                 }
                 else if ((key == SDLK_UP || key == SDLK_DOWN) && i && i->kind == "member")
                     return tab(key == SDLK_UP, true);
-                else if (i && !i->editable() && i->action && (key == SDLK_SPACE || key == SDLK_RETURN || key == SDLK_KP_ENTER))
+                else if (command == Command::activate)
                     return request({ { "type", "activate" }, { "id", i->id } });
                 else if (i && i->kind == "otp-input")
                 {
@@ -1729,7 +1816,7 @@ namespace goo_scene {
                     if (key==SDLK_LEFT || key==SDLK_RIGHT) {
                         for (const auto& span:i->annotations) if (span.token && caret>size_t(span.begin) && caret<size_t(span.end)) {
                             caret=key==SDLK_LEFT ? size_t(span.begin) : size_t(span.end);
-                            if (!shift) anchor=caret;
+                            anchor = size_t(foil_input::anchor(anchor, caret, shift));
                             break;
                         }
                     }
@@ -1738,7 +1825,7 @@ namespace goo_scene {
                             int row=doc->row_for(int(caret));
                             if (int(caret)>doc->end(row)) {
                                 caret=caret>old_caret && row+1<doc->count ? doc->rows[row+1] : doc->end(row);
-                                if (!shift) anchor=caret;
+                                anchor = size_t(foil_input::anchor(anchor, caret, shift));
                             }
                         }
                     if (caret != old_caret || anchor != old_anchor || old_affinity!=caret_affinity)

@@ -1,3 +1,4 @@
+// The native and WASM adapters supply SceneFonts::resolve_glyph for their installed faces.
 // Shape each directional, single-face run in logical order, then emit it in visual order.
 // Grapheme stops stay in UTF-8 source bytes for SDL input and clipboard operations.
 struct ShapedLine {
@@ -30,6 +31,7 @@ struct ShapedLines {
         ShapedLine line;
     } entries[256]{};
     uint64 clock = 0;
+    unsigned shape_count = 0;
     size_t key_bytes = 0;
     ShapedLine scratch;
 
@@ -38,7 +40,7 @@ struct ShapedLines {
     ShapedLines& operator=(const ShapedLines&) = delete;
 
     ~ShapedLines() {
-        for (Entry& entry : entries) SDL_free(entry.text);
+        for (Entry& entry : entries) free(entry.text);
         for (Font& font : handles) if (font.handle) hb_font_destroy(font.handle);
         if (buffer) hb_buffer_destroy(buffer);
     }
@@ -47,7 +49,7 @@ struct ShapedLines {
         // FreeType's active size is shared with rasterization and measurement.
         if (FT_Set_Pixel_Sizes(face, 0, pixels)) return nullptr;
         for (Font& font : handles) if (font.face == face && font.pixels == pixels) return font.handle;
-        Font& slot = handles[next_font++ % SDL_arraysize(handles)];
+        Font& slot = handles[next_font++ % (sizeof(handles)/sizeof(handles[0]))];
         if (slot.handle) hb_font_destroy(slot.handle);
         slot = {face, pixels, hb_ft_font_create_referenced(face)};
         hb_ft_font_set_load_flags(slot.handle, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP);
@@ -61,7 +63,7 @@ struct ShapedLines {
         }
         Entry* victim = entries;
         for (Entry& entry : entries) {
-            if (entry.face == face && entry.pixels == pixels && entry.rtl == rtl && entry.length == length && !SDL_memcmp(entry.text, text, length)) {
+            if (entry.face == face && entry.pixels == pixels && entry.rtl == rtl && entry.length == length && !memcmp(entry.text, text, length)) {
                 entry.used = ++clock;
                 return entry.line;
             }
@@ -70,14 +72,15 @@ struct ShapedLines {
         // Bound both entry count and total retained UTF-8. All shape arrays scale with the byte count.
         while (key_bytes - victim->length + length > 65536) {
             key_bytes -= victim->length;
-            SDL_free(victim->text);
+            free(victim->text);
             *victim = {};
             victim = entries;
             for (Entry& entry : entries) if (entry.used && (!victim->used || entry.used < victim->used)) victim = &entry;
         }
         key_bytes = key_bytes - victim->length + length;
-        victim->text = static_cast<char*>(SDL_realloc(victim->text, length + 1));
-        SDL_memcpy(victim->text, text, length + 1);
+        victim->text = static_cast<char*>(realloc(victim->text, length + 1));
+        memcpy(victim->text, text, length);
+        victim->text[length] = 0;
         victim->length = length;
         victim->face = face;
         victim->pixels = pixels;
@@ -91,23 +94,34 @@ struct ShapedLines {
 };
 
 inline ShapedLine ShapedLines::shape(SceneFonts& fonts, FT_Face base, const char* text, size_t size, int pixels, bool rtl) {
+    ++shape_count;
     ShapedLine out;
     if (!size) { out.stops.emplace_back(0,0); return out; }
     std::vector<FriBidiChar> chars;
     std::vector<size_t> bytes,graphemes{0};
     std::vector<FT_Face> faces;
     utf8proc_int32_t state=0,prior=0;
+    size_t cluster=0;
     for (size_t at=0;at<size;) {
         utf8proc_int32_t cp;
         auto length=utf8proc_iterate(reinterpret_cast<const uint8_t*>(text+at),size-at,&cp);
         if (length<=0) {cp=0xfffd;length=1;}
         bool starts=!at || utf8proc_grapheme_break_stateful(prior,cp,&state);
-        if (at && starts) graphemes.push_back(at);
+        if (at && starts) {graphemes.push_back(at);cluster=faces.size();}
         prior=cp;bytes.push_back(at);chars.push_back(cp);
         FT_Face face=base;
         if (!starts && (FT_Get_Char_Index(faces.back(),cp) || cp==0x200c || cp==0x200d || cp==0xfe0f))
             face=faces.back();
-        else fonts.resolve_glyph(face,cp);
+        else {
+            fonts.resolve_glyph(face,cp);
+            // A subset can cover the base letter while lacking its mark.
+            // Keep a cluster in one face whenever the fallback covers both.
+            if (!starts && face!=faces.back()) {
+                size_t k=cluster;
+                while (k<faces.size() && FT_Get_Char_Index(face,chars[k])) ++k;
+                if (k==faces.size()) for (k=cluster;k<faces.size();++k) faces[k]=face;
+            }
+        }
         faces.push_back(face);at+=length;
     }
     bytes.push_back(size);graphemes.push_back(size);
@@ -135,6 +149,19 @@ inline ShapedLine ShapedLines::shape(SceneFonts& fonts, FT_Face base, const char
         const bool reverse=(levels[run.first]&1)!=0;
         hb_buffer_set_direction(buffer,reverse ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
         hb_buffer_add_utf8(buffer,text,int(size),unsigned(bytes[run.first]),int(bytes[run.last]-bytes[run.first]));
+        // Use the same extended grapheme boundaries for shaping and editing.
+        // Never split an Indic conjunct into two independently selectable marks.
+        unsigned units=0;
+        hb_glyph_info_t* input=hb_buffer_get_glyph_infos(buffer,&units);
+        for (unsigned j=0;j<units;++j) {
+            size_t at=input[j].cluster;
+            size_t lo=0,hi=graphemes.size()-1;
+            while (lo+1<hi) {
+                size_t mid=(lo+hi)/2;
+                if (graphemes[mid]<=at) lo=mid; else hi=mid;
+            }
+            input[j].cluster=unsigned(graphemes[lo]);
+        }
         hb_buffer_guess_segment_properties(buffer);hb_shape(font,buffer,nullptr,0);
         unsigned length=0;
         auto* info=hb_buffer_get_glyph_infos(buffer,&length);
