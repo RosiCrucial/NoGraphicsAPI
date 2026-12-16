@@ -33,6 +33,15 @@
 namespace goo_scene {
     #include "scene_document.hpp"
 
+    struct TextUnits {
+        const char* data;
+        size_t remaining;
+        unsigned read() {
+            if (!*data) { ++data; --remaining; return 0; }
+            return SDL_StepUTF8(&data, &remaining);
+        }
+    };
+
     inline size_t previous(const std::string& text, size_t pos)
     {
         if (!pos)
@@ -326,6 +335,7 @@ namespace goo_scene {
         DocumentCache documents;
         float scroll_x = 0;
         std::optional<float> caret_affinity;
+        bool caret_upstream = false;
         bool selection_fits = false;
         float stable_selection_left = 1, stable_selection_right = 0;
         bool preview_armed = false;
@@ -671,8 +681,9 @@ namespace goo_scene {
             background = next_background >= 0 ? next_background : 0xffffff;
             if (const auto* item = focused(); item && item->editable())
             {
-                caret = std::min(caret, item->value.size());
-                anchor = std::min(anchor, item->value.size());
+                const bool segmented = foil_input::segmented(item->kind.c_str());
+                caret = size_t(foil_input::endpoint(caret, item->value.size(), segmented));
+                anchor = size_t(foil_input::endpoint(anchor, item->value.size(), segmented));
             }
             else
             {
@@ -706,6 +717,7 @@ namespace goo_scene {
         void clear_text_state()
         {
             caret = anchor = 0;
+            caret_upstream = false;
             scroll_x = 0;
             caret_affinity.reset();
             preedit.clear();
@@ -721,27 +733,12 @@ namespace goo_scene {
                     unmounted_drafts[parked->id] = {parked->pane, parked->value};
                 parked.reset();
                 focus = i ? i->id : "";
-                if (i && i->editable() && !(i->kind == "textarea" && i->style == "base"))
-                    caret = anchor = i->value.size();
+                if (i && i->editable())
+                    caret = anchor = size_t(foil_input::focusAt(i->value.size(), i->kind == "textarea" && i->style == "base"));
 #ifdef GOO_LIVE_ANNOUNCEMENTS
                 sync_accessibility();
 #endif
             }
-        }
-
-        bool move_radio(Item& item, int direction)
-        {
-            int pos = int(&item - items.data()), count = int(items.size());
-            for (int n = 0; n < count; ++n)
-            {
-                pos = int(foil_input::cycle(pos,direction < 0,count));
-                Item& peer = items[pos];
-                if (peer.kind != "radio" || peer.group != item.group || !peer.focusable()) continue;
-                if (!foil_input::scope(modal, peer.modal, false)) continue;
-                focus_on(&peer);
-                return peer.value == "true" || request({{"type", "activate"}, {"id", peer.id}});
-            }
-            return true;
         }
 
         bool combo_action(const Item& item, const char* action)
@@ -749,15 +746,16 @@ namespace goo_scene {
             return request({{"type", "combo"}, {"id", item.id}, {"action", action}});
         }
 
-        bool candidate(const Item& next, const Item* current) const
+        int candidate(const Item& next, const Item* current, foil_input::Command mode = foil_input::Command::tab) const
         {
-            const bool same = current && !current->tab_entry && !current->group.empty() && next.kind == current->kind && next.group == current->group;
+            const bool same = current && !current->group.empty() && next.kind == current->kind && next.group == current->group;
             const Rect visible = next.clip ? next.clip->intersect({next.x,next.y,next.w,next.h}) : Rect{0,0,1,1};
-            return foil_input::candidate(next.focusable(), next.tab_entry, next.kind == "combo-option", modal, next.modal,
-                                         visible.w && visible.h, same);
+            return int(foil_input::candidate(next.focusable(), next.tab_entry, foil_input::option(next.kind.c_str()), modal, next.modal,
+                visible.w > 0 && visible.h > 0, same, current && !current->tab_entry, mode == foil_input::Command::peer,
+                mode == foil_input::Command::members, foil_input::entry(next.kind.c_str())));
         }
 
-        bool tab(bool backwards, bool members = false)
+        bool navigate(foil_input::Command mode, bool backwards)
         {
             int count = int(items.size());
             int index = backwards ? 0 : count - 1;
@@ -765,10 +763,12 @@ namespace goo_scene {
             if (current && !parked) index = int(current - items.data());
             for (int n = 0; n < count; ++n) {
                 index = int(foil_input::cycle(index,backwards,count));
-                const Item& next = items[index];
-                if ((members && next.kind != "member") || !candidate(next, current)) continue;
+                Item& next = items[index];
+                const int action = candidate(next, current, mode);
+                if (!action) continue;
                 const bool notify = next.notify_tab_focus && focus != next.id;
                 focus_on(&next);
+                if (action == 2) return primary_action(next);
                 return !notify || request({{"type", "focus"}, {"id", next.id}});
             }
             return true;
@@ -824,6 +824,7 @@ namespace goo_scene {
             if (inputs_locked || i.read_only)
                 return true;
             caret_affinity.reset();
+            caret_upstream = false;
             size_t lo = std::min(anchor, caret), hi = std::max(anchor, caret);
             if (i.multiline() && data.find('\r') != std::string::npos) {
                 std::string normalized;
@@ -848,31 +849,19 @@ namespace goo_scene {
                 } while (at<data.size());
                 return true;
             }
-            if (i.otp_cells && !data.empty()) {
-                if (data.size() > 65536 || i.value.size() >= size_t(i.otp_cells)) return true;
-                std::string result = i.value;
-                for (char c : normalize_mask_input(data, true)) {
-                    if (c >= '0' && c <= '9') result.push_back(c);
-                    if (result.size() == size_t(i.otp_cells)) break;
-                }
-                if (result == i.value) return true;
-                i.value = std::move(result);
-                caret = anchor = i.value.size();
-                preedit.clear();
-                return input_changed(i);
-            }
-            if (!i.input_pattern.empty() || i.input_fraction >= 0)
+            const size_t cells = size_t(foil_input::cells(foil_input::segmented(i.kind.c_str()), i.otp_cells));
+            if (cells || !i.input_pattern.empty() || i.input_fraction >= 0)
             {
                 if (data.size() > 65536) return true;
-                const bool numeric = i.input_fraction >= 0;
-                const std::string inserted = normalize_mask_input(data, numeric);
-                if (i.value.size() - (hi-lo) + inserted.size() > 65536) return true;
+                lo = size_t(foil_input::endpoint(lo, i.value.size(), cells && !data.empty()));
+                hi = size_t(foil_input::endpoint(hi, i.value.size(), cells && !data.empty()));
                 std::string pending = i.value, formatted;
-                pending.replace(lo, hi-lo, inserted);
+                pending.replace(lo, hi - lo, data);
                 size_t mapped;
-                const bool valid = numeric ? mask_number(pending, lo+inserted.size(), i.input_fraction, formatted, mapped) :
-                                             mask_pattern(i.input_pattern, pending, lo+inserted.size(), formatted, mapped);
-                if (!valid || formatted.size() > 65536) return true;
+                if (!goo_text::format_edit(TextUnits{pending.data(), pending.size()}, lo + data.size(),
+                                           i.input_pattern, i.input_fraction, size_t(foil_input::capacity(cells, i.value.size(), pending.size())),
+                                           formatted, mapped))
+                    return true;
                 caret = anchor = mapped;
                 preedit.clear();
                 if (formatted == i.value) return true;
@@ -983,22 +972,19 @@ namespace goo_scene {
         size_t visual_step(const Item& item,bool right,bool collapse) {
             const auto it=input_stops.find(item.id);
             if (!item.should_shape(item.value.data(),item.value.size()) || it==input_stops.end())
-                return collapse ? (right ? std::max(anchor,caret) : std::min(anchor,caret)) : adjacent_grapheme(item,caret,right);
+                return size_t(foil_input::horizontal(std::min(anchor, caret), std::max(anchor, caret), right,
+                    !collapse, adjacent_grapheme(item, caret, right)));
             const auto& stops=it->second;
             auto from=stops.end();
-            if (collapse) {
-                for (auto stop=stops.begin();stop!=stops.end();++stop) {
-                    if (stop->first!=caret && stop->first!=anchor) continue;
-                    if (from==stops.end() || right) from=stop;
-                }
-                if (from!=stops.end()) {caret_affinity=from->second;return from->first;}
-            }
-            for (auto stop=stops.begin();stop!=stops.end();++stop) {
-                if (stop->first!=caret) continue;
-                if (from==stops.end() || (caret_affinity && std::abs(stop->second-*caret_affinity)<std::abs(from->second-*caret_affinity))) from=stop;
+            for (auto stop=stops.begin(); stop!=stops.end(); ++stop) {
+                const bool nearer = from!=stops.end() && caret_affinity &&
+                    std::abs(stop->second-*caret_affinity) < std::abs(from->second-*caret_affinity);
+                if (foil_input::preferStop(collapse, right, stop->first==caret || stop->first==anchor,
+                                          stop->first==caret, from==stops.end(), nearer)) from=stop;
             }
             auto move=[&](auto stop){caret_affinity=stop->second;return stop->first;};
             if (from==stops.end()) return adjacent_grapheme(item,caret,right!=item.rtl);
+            if (collapse) return move(from);
             const float start=from->second;
             if (right) {
                 for (++from;from!=stops.end();++from) if (from->second>start+.01f) return move(from);
@@ -1016,18 +1002,21 @@ namespace goo_scene {
 
         void point_caret(const Item& i, float x, float y, bool extend)
         {
-            if (i.kind == "otp-input") {
-                caret = anchor = i.value.size();
+            caret_upstream = false;
+            if (foil_input::segmented(i.kind.c_str())) {
+                caret = anchor = size_t(foil_input::endpoint(caret, i.value.size(), true));
                 return;
             }
             if (i.multiline()) {
                 DocumentLayout* doc=documents.find(i.id.c_str());
                 if (!doc || !doc->count) return;
-                int row=SDL_clamp(int(SDL_floorf((y-doc->y)/doc->pitch))+doc->first,0,doc->count-1);
-                caret=SDL_min(i.value.size(),size_t(doc->nearest(row,x-doc->x)));
-                for (const auto& span:i.annotations) if (span.token && caret>size_t(span.begin) && caret<size_t(span.end)) {
-                    caret=(2*caret<size_t(span.begin+span.end)) ? size_t(span.begin) : size_t(span.end); break;
-                }
+                const float top = i.clip ? SDL_max(i.y, i.clip->y) : i.y;
+                const float bottom = i.clip ? SDL_min(i.y+i.h, i.clip->y+i.clip->h) : i.y+i.h;
+                const goo_text::Caret hit = goo_text::hit_caret(*doc, x-doc->x, y, doc->y, doc->pitch, top, bottom);
+                caret = size_t(hit.index);
+                for (const auto& span : i.annotations) if (span.token)
+                    caret = size_t(foil_input::tokenEdge(caret, span.begin, span.end, 0));
+                caret_upstream = hit.upstream && size_t(hit.index)==caret;
                 anchor = size_t(foil_input::anchor(anchor, caret, extend));
                 doc->desired_x=-1;
                 return;
@@ -1167,7 +1156,8 @@ namespace goo_scene {
 
         bool primary_action(Item& i)
         {
-            switch (int(foil_input::press(i.interaction=="dismiss",i.kind=="combobox",i.direct,i.boolean_input(),i.kind=="radio",i.value=="true"))) {
+            switch (int(foil_input::press(i.interaction == "dismiss", foil_input::picker(i.kind.c_str()), i.direct,
+                                          i.boolean_input(), foil_input::exclusive(i.kind.c_str()), i.value == "true"))) {
             case 0: return true;
             case 2: return combo_action(i,"open");
             case 3: return set_input(i,"true");
@@ -1336,12 +1326,12 @@ namespace goo_scene {
                                 (pane.horizontal ? pan_x : pan_y) = pane.id;
                         }
                     }
-                    const bool keep = i && (i->kind == "combo-option" || i->interaction == "dismiss" ||
-                        i->interaction == "modal-padding" || (app_menu_enabled && i->interaction == "app-menu"));
+                    const bool keep = i && (foil_input::keep(foil_input::option(i->kind.c_str()), foil_input::keepFocus(i->interaction.c_str())) ||
+                                            (app_menu_enabled && i->interaction == "app-menu"));
                     edge = foil_input::step(int(foil_input::Event::down), phase,
                         i != nullptr, i && i->interaction == "drag", i && i->text_selection, i && i->maximum, i && i->editable(),
                         !pan_x.empty() || !pan_y.empty(), keep,
-                        active && active->kind == "combobox" && active->expanded && active != i && (!i || i->group != active->id));
+                        active && foil_input::outside(foil_input::picker(active->kind.c_str()), active->expanded, active == i, i && i->group == active->id));
                     if (!edge.close) break;
                     if (attempt || !combo_action(*active, "dismiss")) return false;
                     // Synchronous dispatch replaced the item bank. Resolve the press again.
@@ -1507,7 +1497,7 @@ namespace goo_scene {
                 Item* active = focused();
                 const Item* last = dismissal();
                 const foil_input::Transition edge = foil_input::step(int(Event::blur), phase,
-                    active && active->kind == "combobox" && active->expanded, last && last->dismiss_on_blur);
+                    active && foil_input::picker(active->kind.c_str()) && active->expanded, last && last->dismiss_on_blur);
                 phase = int(edge.phase);
                 const Action command = Action(int(edge.action));
                 if (command == Action::closeCombo) return combo_action(*active, "dismiss");
@@ -1630,8 +1620,9 @@ namespace goo_scene {
                 int code = 0;
                 while (code < foil_input::Other && keys[code] != (key == SDLK_KP_ENTER ? SDLK_RETURN : key)) ++code;
                 const foil_input::Transition edge = foil_input::step(int(foil_input::Event::key), phase, code, bound, shift,
-                    ctrl || (e.key.mod & SDL_KMOD_ALT), !preedit.empty(), i && i->kind == "radio", i && i->kind == "combobox",
-                    i && i->maximum, i && i->editable(), i && i->multiline(), i && i->action, e.key.repeat, shortcut, i && i->boolean_input());
+                    ctrl || (e.key.mod & SDL_KMOD_ALT), !preedit.empty(), i && foil_input::exclusive(i->kind.c_str()), i && foil_input::picker(i->kind.c_str()),
+                    i && i->maximum, i && i->editable(), i && i->multiline(), i && i->action, e.key.repeat, shortcut, i && i->boolean_input(),
+                    i && foil_input::entry(i->kind.c_str()), i && i->expanded);
                 const Command command = Command(int(edge.action));
                 if (edge.focus && !keyboard_focus_ring) {
                     keyboard_focus_ring = true;
@@ -1656,25 +1647,17 @@ namespace goo_scene {
                 if (i && i->multiline()) {
                     DocumentLayout* doc=documents.find(i->id.c_str());
                     if (doc && doc->count) {
-                        int row=doc->row_for(int(caret));
-                        if ((command == Command::move && code < foil_input::PageUp) || key==SDLK_PAGEUP || key==SDLK_PAGEDOWN) {
-                            if (doc->desired_x<0) doc->desired_x=doc->column(row,int(caret));
-                            int step=key==SDLK_UP || key==SDLK_DOWN ? 1 : doc->visible;
-                            int target=SDL_clamp(row+(key==SDLK_UP || key==SDLK_PAGEUP ? -step : step),0,doc->count-1);
-                            caret=doc->nearest(target,doc->desired_x);
+                        if (command == Command::move) {
+                            const goo_text::Caret at = goo_text::move_caret(*doc, int(caret), caret_upstream, code, doc->desired_x);
+                            caret = size_t(at.index);
+                            doc->desired_x = at.column;
+                            caret_upstream = at.upstream;
                             anchor = size_t(foil_input::anchor(anchor, caret, shift));
-                            doc->last_caret=-1;
-                            redraw=true;
+                            doc->last_caret = -1;
+                            redraw = true;
                             return true;
                         }
-                        doc->desired_x=-1;
-                        if (!ctrl && command == Command::move && code >= foil_input::Home) {
-                            caret=key==SDLK_HOME ? doc->rows[row] : doc->end(row);
-                            anchor = size_t(foil_input::anchor(anchor, caret, shift));
-                            doc->last_caret=-1;
-                            redraw=true;
-                            return true;
-                        }
+                        doc->desired_x = -1;
                     }
                     if (key==SDLK_RETURN || key==SDLK_KP_ENTER) {
                         redraw=true;
@@ -1692,25 +1675,17 @@ namespace goo_scene {
                 // Leave the frame available for the SDL_TEXT_INPUT that changes it.
                 if (!i || !i->editable() || key == SDLK_TAB)
                     redraw = true;
-                if (command == Command::tab)
+                if (command == Command::tab || command == Command::peer || command == Command::members)
                 {
-                    if (i && i->kind == "combobox" && i->expanded && !combo_action(*i, "dismiss")) return false;
-                    return tab(shift);
-                }
-                else if (i && i->kind == "radio")
-                {
-                    if (e.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) return true;
-                    if (command == Command::radio) return move_radio(*i, foil_input::direction(code,i->rtl) ? 1 : -1);
-                    if (command == Command::activate && i->value != "true")
-                        return request({{"type", "activate"}, {"id", i->id}});
+                    const bool backwards = command == Command::tab ? shift : !foil_input::direction(code, i && i->rtl);
+                    if (edge.close && !combo_action(*i, "dismiss")) return false;
+                    return navigate(command, backwards);
                 }
                 else if (command == Command::combo)
                 {
                     redraw = true;
-                    const char* commands[] = {"", "open", "previous", "next", "confirm", "dismiss"};
-                    const int choice = code == foil_input::Up ? 0 : code == foil_input::Down ? 1 : code == foil_input::Escape ? 3 : 2;
-                    const int action = int(foil_input::combo(choice, i->expanded));
-                    return !action || combo_action(*i, commands[action]);
+                    const int action = int(foil_input::combo(code, i->expanded));
+                    return !action || combo_action(*i, foil_input::actions[action]);
                 }
                 else if (command == Command::arm)
                 {
@@ -1728,75 +1703,55 @@ namespace goo_scene {
                     }
                     return true;
                 }
-                else if ((key == SDLK_UP || key == SDLK_DOWN) && i && i->kind == "member")
-                    return tab(key == SDLK_UP, true);
                 else if (command == Command::activate)
-                    return request({ { "type", "activate" }, { "id", i->id } });
-                else if (i && i->kind == "otp-input")
-                {
-                    // OtpState accepts the next digit or removes the last one, regardless
-                    // of the clicked cell. The text input event delivers layout-aware digits.
-                    caret = anchor = i->value.size();
-                    if (ctrl && key == SDLK_V && i->otp_cells && !inputs_locked) {
-                        char* data = SDL_GetClipboardText();
-                        std::string paste = data ? data : "";
-                        SDL_free(data);
-                        redraw = true;
-                        return paste.empty() || replace_selection(*i, paste);
-                    }
-                    if (key == SDLK_BACKSPACE && caret) {
-                        anchor = previous(i->value, caret);
-                        redraw = true;
-                        return replace_selection(*i, "");
-                    }
-                }
+                    return primary_action(*i);
                 else if (i && i->editable())
                 {
+                    using Edit = foil_input::Edit;
+                    static constexpr SDL_Keycode text_keys[] = {SDLK_LEFT, SDLK_RIGHT, SDLK_HOME, SDLK_END,
+                        SDLK_BACKSPACE, SDLK_DELETE, SDLK_A, SDLK_C, SDLK_X, SDLK_V};
+                    unsigned k = 0;
+                    while (k < SDL_arraysize(text_keys) && key != text_keys[k]) ++k;
+                    const bool segmented = foil_input::segmented(i->kind.c_str());
+                    const Edit edit = Edit(int(foil_input::editKey(k, ctrl, segmented)));
+                    if (edit == Edit::device || edit == Edit::block) return true;
                     const size_t old_caret = caret, old_anchor = anchor;
                     const auto old_affinity=caret_affinity;
-                    if (key==SDLK_HOME || key==SDLK_END || (ctrl && key==SDLK_A)) caret_affinity.reset();
-                    if (ctrl && key == SDLK_A)
-                    {
+                    if (edit == Edit::start || edit == Edit::end || edit == Edit::all) caret_affinity.reset();
+                    if (edit == Edit::all) {
                         anchor = 0;
                         caret = i->value.size();
+                    } else if (edit == Edit::start || edit == Edit::end || edit == Edit::left || edit == Edit::right) {
+                        if (edit == Edit::start || edit == Edit::end)
+                            caret = edit == Edit::start ? 0 : i->value.size();
+                        else
+                            caret = visual_step(*i, edit == Edit::right, !shift && caret != anchor);
+                        anchor = size_t(foil_input::anchor(anchor, caret, shift));
                     }
-                    else if (key == SDLK_HOME || key == SDLK_END || key == SDLK_LEFT || key == SDLK_RIGHT)
-                    {
-                        if (key == SDLK_HOME)
-                            caret = 0;
-                        if (key == SDLK_END)
-                            caret = i->value.size();
-                        if (key == SDLK_LEFT)
-                            caret = visual_step(*i,false,!shift && caret!=anchor);
-                        if (key == SDLK_RIGHT)
-                            caret = visual_step(*i,true,!shift && caret!=anchor);
-                        if (!shift)
-                            anchor = caret;
-                    }
-                    else if (key == SDLK_BACKSPACE || key == SDLK_DELETE)
+                    else if (edit == Edit::back || edit == Edit::erase)
                     {
                         if (i->read_only) return true;
                         if (inputs_locked)
                             return true;
                         if (caret == anchor)
-                            anchor = adjacent_grapheme(*i,caret,key==SDLK_DELETE);
+                            anchor = adjacent_grapheme(*i, caret, edit == Edit::erase);
                         if (caret != anchor)
                         {
                             redraw = true;
                             return replace_selection(*i, "");
                         }
                     }
-                    else if (ctrl && (key == SDLK_C || key == SDLK_X) && caret != anchor)
+                    else if ((edit == Edit::copy || edit == Edit::cut) && caret != anchor)
                     {
                         if (i->masked) return true;
                         SDL_SetClipboardText(i->value.substr(std::min(caret, anchor), std::max(caret, anchor) - std::min(caret, anchor)).c_str());
-                        if (key == SDLK_X && !inputs_locked && !i->read_only)
+                        if (edit == Edit::cut && !inputs_locked && !i->read_only)
                         {
                             redraw = true;
                             return replace_selection(*i, "");
                         }
                     }
-                    else if (ctrl && key == SDLK_V && !inputs_locked)
+                    else if (edit == Edit::paste && !inputs_locked && !i->read_only)
                     {
                         if (i->paste_images && !i->read_only) {
                             for (const char* mime:{"image/png","image/jpeg","image/webp","image/gif","image/bmp","image/tiff"}) {
@@ -1813,9 +1768,9 @@ namespace goo_scene {
                         redraw = true;
                         return replace_selection(*i, paste);
                     }
-                    if (key==SDLK_LEFT || key==SDLK_RIGHT) {
+                    if (edit == Edit::left || edit == Edit::right) {
                         for (const auto& span:i->annotations) if (span.token && caret>size_t(span.begin) && caret<size_t(span.end)) {
-                            caret=key==SDLK_LEFT ? size_t(span.begin) : size_t(span.end);
+                            caret = size_t(foil_input::tokenEdge(caret, span.begin, span.end, edit == Edit::left ? 1 : 2));
                             anchor = size_t(foil_input::anchor(anchor, caret, shift));
                             break;
                         }
@@ -1824,10 +1779,12 @@ namespace goo_scene {
                         if (auto* doc=documents.find(i->id.c_str()); doc && doc->count) {
                             int row=doc->row_for(int(caret));
                             if (int(caret)>doc->end(row)) {
-                                caret=caret>old_caret && row+1<doc->count ? doc->rows[row+1] : doc->end(row);
+                                caret = size_t(foil_input::foldEdge(caret, old_caret, doc->end(row),
+                                    row+1 < doc->count ? doc->rows[row+1] : doc->end(row)));
                                 anchor = size_t(foil_input::anchor(anchor, caret, shift));
                             }
                         }
+                    if (caret != old_caret) caret_upstream = false;
                     if (caret != old_caret || anchor != old_anchor || old_affinity!=caret_affinity)
                         redraw = true;
                 }

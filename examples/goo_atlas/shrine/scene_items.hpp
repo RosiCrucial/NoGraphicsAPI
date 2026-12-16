@@ -1,6 +1,5 @@
 #pragma once
 #include <SDL3/SDL.h>
-#include "input_mask.hpp"
 #include "display.h"
 #include <algorithm>
 #include <cerrno>
@@ -118,7 +117,7 @@ namespace goo_scene {
         int input_fraction = -1, otp_cells = 0;
         bool notify_tab_focus = false;
         bool dirty = false, live = false, expanded = false, modal = false, keys = false, tab_entry = true;
-        float thumb_radius() const { return float(foil_input::thumbInset(w, h, style == "base" || style == "component-slider")); }
+        float thumb_radius() const { return float(foil_input::thumbInset(w, h, foil_input::inset(style.c_str()))); }
         int slider_position(float x_pos) const
         {
             const float r = thumb_radius();
@@ -128,7 +127,7 @@ namespace goo_scene {
         SceneOutline* outline = nullptr;
         std::string keywords;
         std::vector<std::string> host_keys;
-        bool boolean_input() const { return kind == "checkbox" || kind == "switch"; }
+        bool boolean_input() const { return foil_input::toggle(kind.c_str()); }
         bool should_shape(const char* text, size_t length) const
         {
             if (masked || surface_ink) return false;
@@ -137,10 +136,10 @@ namespace goo_scene {
                 if ((unsigned char)text[i] >= 0xcc) return true;
             return false;
         }
-        bool multiline() const { return kind == "textarea" || kind == "editor"; }
+        bool multiline() const { return foil_input::document(kind.c_str()); }
         bool editable() const
         {
-            return multiline() || kind == "input" || kind == "otp-input" || (kind == "combobox" && searchable && expanded);
+            return foil_input::edit(kind.c_str()) || (foil_input::picker(kind.c_str()) && searchable && expanded);
         }
         bool focusable() const
         {
@@ -393,10 +392,10 @@ namespace goo_scene {
         i.expanded = obj.value("expanded", false);
         if (obj.contains("searchable") && !obj["searchable"].is_boolean()) return false;
         i.searchable = obj.value("searchable", true);
-        if ((i.kind == "radio" || i.kind == "combo-option") && i.group.empty()) return false;
+        if ((foil_input::exclusive(i.kind.c_str()) || foil_input::option(i.kind.c_str())) && i.group.empty()) return false;
         if (i.focusable() && i.id.empty())
             return false;
-        if (i.boolean_input() || i.kind == "radio")
+        if (i.boolean_input() || foil_input::exclusive(i.kind.c_str()))
         {
             if ((i.value != "true" && i.value != "false" && !(i.kind == "checkbox" && i.value == "mixed")) || !string(obj, "label", i.label) ||
                 (obj.contains("rtl") && !obj["rtl"].is_boolean()))

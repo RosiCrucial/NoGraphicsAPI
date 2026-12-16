@@ -759,7 +759,7 @@ struct ScenePainter
                 at=end;
             }
         }
-        int caret_row=doc.row_for(caret);
+        int caret_row=doc.row_for(caret,focus && scene.caret_upstream);
         if (doc.no_wrap && focus && (doc.last_caret!=caret || changed)) {
             float current=doc.column(caret_row,caret);
             doc.horizontal_scroll=SDL_clamp(doc.horizontal_scroll,current-width+1,current);

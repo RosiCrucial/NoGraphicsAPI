@@ -149,6 +149,8 @@ struct Rows {
     Rows(const Rows&) = delete;
     Rows& operator=(const Rows&) = delete;
     ~Rows() { free(rows); free(ends); free(logical); free(prefix); free(continuation); free(points); free(spans); }
+    // Native rows already have their stops. Browser fields shape on demand.
+    void ensure(int) {}
     bool visual(int row) const { return row < slots && spans[row].length; }
     void record(int row, int index, float x) {
         if (slots < count) {
@@ -253,4 +255,35 @@ struct Rows {
         first=int(foil_input::scroll(first,lines,count>visible ? count-visible : 0));
     }
 };
+
+struct Caret {
+    int index, upstream;
+    float column;
+};
+
+inline Caret locate(const Rows& f, int row, int at, float column = -1) {
+    return { at, int(foil_input::upstream(f.soft(row), at, f.end(row))), column };
+}
+
+template<class Layout>
+Caret hit_caret(Layout& f, float x, float y, float origin, float pitch, float top, float bottom) {
+    const int last = f.first + f.visible < f.count ? f.first + f.visible - 1 : f.count - 1;
+    const int row = int(foil_input::hitRow(y, origin, pitch, f.first, last));
+    f.ensure(row);
+    const int at = int(foil_input::pointAt(y, top, bottom, f.rows[f.first], f.end(last), f.nearest(row, x)));
+    return locate(f, row, at);
+}
+
+template<class Layout>
+Caret move_caret(Layout& f, int caret, bool upstream, int key, float column) {
+    const int row = f.row_for(caret, upstream);
+    f.ensure(row);
+    if (column < 0) column = f.column(row, caret);
+    const int target = int(foil_input::caretRow(key, row, f.visible, f.count));
+    const int at = target < 0 ? 0 : target >= f.count ? f.count-1 : target;
+    f.ensure(at);
+    const int index = int(foil_input::caretPosition(key, target, f.count, f.length,
+        f.rows[at], f.end(at), f.nearest(at, column)));
+    return locate(f, at, index, float(foil_input::caretColumn(key, column)) - 1);
+}
 }
