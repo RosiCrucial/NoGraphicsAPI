@@ -46,6 +46,8 @@ typedef struct {
     guint index;
     uint64_t version;
     int flags;
+    gchar *value;
+    gint length, anchor, caret, current, maximum;
 } GooAccessible;
 typedef AtkObjectClass GooAccessibleClass;
 static void action_init(AtkActionIface *iface);
@@ -57,21 +59,29 @@ static gint action_count(AtkAction *o) {
     return item->channel && (item->flags&GOO_ENABLED) ? 1 : 0;
 }
 static const gchar *action_name(AtkAction *o,gint i) {
-    return i!=0 ? NULL : atk_object_get_role(ATK_OBJECT(o))==ATK_ROLE_PUSH_BUTTON ? "press" : "toggle";
+    if (i) return NULL;
+    switch (atk_object_get_role(ATK_OBJECT(o))) {
+    case ATK_ROLE_COMBO_BOX:return "open";
+    case ATK_ROLE_ENTRY:case ATK_ROLE_PASSWORD_TEXT:case ATK_ROLE_SLIDER:return "focus";
+    case ATK_ROLE_PUSH_BUTTON:case ATK_ROLE_MENU_ITEM:return "press";
+    case ATK_ROLE_PAGE_TAB:case ATK_ROLE_TREE_ITEM:case ATK_ROLE_LIST_ITEM:return "select";
+    default:return "toggle";
+    }
 }
-static gboolean do_action(AtkAction *o,gint i) {
-    GooAccessible *item=(GooAccessible*)o;
+static gboolean enqueue(GooAccessible *item,int op,int begin,int end) {
     GooLiveChannel *ch=item->channel;
-    if (i || !ch || !g_atomic_int_get(&ch->active) ||
+    if (!ch || !g_atomic_int_get(&ch->active) ||
         (item->flags&(GOO_ENABLED|GOO_SHOWING))!=(GOO_ENABLED|GOO_SHOWING) ||
         g_async_queue_length(ch->actions)>=32) return FALSE;
     GooControlAction *a=g_new(GooControlAction,1);
-    a->version=item->version;
-    a->index=item->index;
+    *a=(GooControlAction){.version=item->version,.index=item->index,.op=op,.begin=begin,.end=end};
     g_async_queue_push(ch->actions,a);
     if (ch->wake(ch->user)) return TRUE;
     if (g_async_queue_remove(ch->actions,a)) g_free(a);
     return FALSE;
+}
+static gboolean do_action(AtkAction *o,gint i) {
+    return !i && enqueue((GooAccessible*)o,GOO_PRESS,0,0);
 }
 static void action_init(AtkActionIface *iface) {
     iface->get_n_actions=action_count;
@@ -82,14 +92,30 @@ static void action_init(AtkActionIface *iface) {
 static const struct { int bit; AtkStateType state; } state_map[]={
     {GOO_ENABLED,ATK_STATE_ENABLED},{GOO_ENABLED,ATK_STATE_SENSITIVE},{GOO_ENABLED,ATK_STATE_FOCUSABLE},
     {GOO_SHOWING,ATK_STATE_SHOWING},{GOO_FOCUSED,ATK_STATE_FOCUSED},
-    {GOO_CHECKED,ATK_STATE_CHECKED},{GOO_MIXED,ATK_STATE_INDETERMINATE}
+    {GOO_CHECKED,ATK_STATE_CHECKED},{GOO_MIXED,ATK_STATE_INDETERMINATE},
+    {GOO_EDITABLE,ATK_STATE_EDITABLE},{GOO_SELECTED,ATK_STATE_SELECTED},
+    {GOO_PICKER,ATK_STATE_HAS_POPUP},{GOO_PICKER,ATK_STATE_EXPANDABLE},{GOO_EXPANDED,ATK_STATE_EXPANDED}
 };
 static AtkStateSet *control_states(AtkObject *o) {
     GooAccessible *item=(GooAccessible*)o;
     AtkStateSet *set=atk_state_set_new();
     if (!item->channel) { atk_state_set_add_state(set,ATK_STATE_DEFUNCT); return set; }
     atk_state_set_add_state(set,ATK_STATE_VISIBLE);
-    if (atk_object_get_role(o)!=ATK_ROLE_PUSH_BUTTON) atk_state_set_add_state(set,ATK_STATE_CHECKABLE);
+    switch (atk_object_get_role(o)) {
+    case ATK_ROLE_CHECK_BOX:case ATK_ROLE_RADIO_BUTTON:case ATK_ROLE_TOGGLE_BUTTON:
+#if ATK_CHECK_VERSION(2,56,0)
+    case ATK_ROLE_SWITCH:
+#endif
+        atk_state_set_add_state(set,ATK_STATE_CHECKABLE);break;
+    case ATK_ROLE_PAGE_TAB:case ATK_ROLE_TREE_ITEM:case ATK_ROLE_LIST_ITEM:
+        atk_state_set_add_state(set,ATK_STATE_SELECTABLE);break;
+    case ATK_ROLE_ENTRY:
+        atk_state_set_add_state(set,ATK_STATE_SELECTABLE_TEXT);
+        atk_state_set_add_state(set,item->flags&GOO_MULTILINE ? ATK_STATE_MULTI_LINE : ATK_STATE_SINGLE_LINE);
+        if (!(item->flags&GOO_EDITABLE)) atk_state_set_add_state(set,ATK_STATE_READ_ONLY);
+        break;
+    default:break;
+    }
     for (guint i=0;i<G_N_ELEMENTS(state_map);i++)
         if (item->flags&state_map[i].bit) atk_state_set_add_state(set,state_map[i].state);
     return set;
@@ -100,6 +126,7 @@ static gint control_index(AtkObject *o) {
 }
 static void accessible_finalize(GObject *o) {
     g_free(((GooAccessible*)o)->id);
+    g_free(((GooAccessible*)o)->value);
     G_OBJECT_CLASS(goo_accessible_parent_class)->finalize(o);
 }
 static void goo_accessible_class_init(GooAccessibleClass *cls) {
@@ -108,6 +135,86 @@ static void goo_accessible_class_init(GooAccessibleClass *cls) {
     G_OBJECT_CLASS(cls)->finalize=accessible_finalize;
 }
 static void goo_accessible_init(GooAccessible *o) { (void)o; }
+
+// ATK offsets count characters. Keep all conversion on the bridge thread.
+static gchar *read_text(AtkText *text,gint begin,gint end) {
+    GooAccessible *o=(GooAccessible*)text;
+    if (end<0) end=o->length;
+    if (!o->channel || begin<0 || begin>end || end>o->length) return NULL;
+    return g_utf8_substring(o->value,begin,end);
+}
+static gunichar character_at(AtkText *text,gint index) {
+    GooAccessible *o=(GooAccessible*)text;
+    return index>=0 && index<o->length ? g_utf8_get_char(g_utf8_offset_to_pointer(o->value,index)) : 0;
+}
+static gint text_length(AtkText *text) { return ((GooAccessible*)text)->length; }
+static gint caret_position(AtkText *text) { return ((GooAccessible*)text)->caret; }
+static gint selection_count(AtkText *text) {
+    GooAccessible *o=(GooAccessible*)text;
+    return o->anchor!=o->caret;
+}
+static gchar *read_selection(AtkText *text,gint index,gint *begin,gint *end) {
+    GooAccessible *o=(GooAccessible*)text;
+    if (index || o->anchor==o->caret) return NULL;
+    *begin=MIN(o->anchor,o->caret);
+    *end=MAX(o->anchor,o->caret);
+    return read_text(text,*begin,*end);
+}
+static gboolean select_range(AtkText *text,gint begin,gint end) {
+    GooAccessible *o=(GooAccessible*)text;
+    if (end==-1) end=o->length;
+    if (!o->channel || begin<0 || end<0 || begin>o->length || end>o->length) return FALSE;
+    return enqueue(o,GOO_SET_SELECTION,g_utf8_offset_to_pointer(o->value,begin)-o->value,g_utf8_offset_to_pointer(o->value,end)-o->value);
+}
+static gboolean set_selection(AtkText *text,gint index,gint begin,gint end) {
+    return !index && select_range(text,begin,end);
+}
+static gboolean move_caret(AtkText *text,gint offset) { return select_range(text,offset,offset); }
+static gboolean clear_selection(AtkText *text,gint index) {
+    return !index && selection_count(text) && move_caret(text,caret_position(text));
+}
+static void text_init(AtkTextIface *iface) {
+    iface->get_text=read_text;
+    iface->get_character_at_offset=character_at;
+    iface->get_character_count=text_length;
+    iface->get_caret_offset=caret_position;
+    iface->get_n_selections=selection_count;
+    iface->get_selection=read_selection;
+    iface->set_caret_offset=move_caret;
+    iface->set_selection=set_selection;
+    iface->add_selection=select_range;
+    iface->remove_selection=clear_selection;
+}
+typedef GooAccessible GooEntry;
+typedef GooAccessibleClass GooEntryClass;
+G_DEFINE_TYPE_WITH_CODE(GooEntry,goo_entry,goo_accessible_get_type(),G_IMPLEMENT_INTERFACE(ATK_TYPE_TEXT,text_init))
+static void goo_entry_init(GooEntry *o) { (void)o; }
+static void goo_entry_class_init(GooEntryClass *cls) { (void)cls; }
+
+static void slider_read(AtkValue *value,gdouble *number,gchar **display) {
+    GooAccessible *o=(GooAccessible*)value;
+    if (number) *number=o->current;
+    if (display) *display=g_strdup(o->value);
+}
+static AtkRange *slider_range(AtkValue *value) {
+    return atk_range_new(0,((GooAccessible*)value)->maximum,NULL);
+}
+static gdouble slider_increment(AtkValue *value) { (void)value;return 1; }
+static void slider_set(AtkValue *value,gdouble number) {
+    GooAccessible *o=(GooAccessible*)value;
+    if (number>=0 && number<=o->maximum) enqueue(o,GOO_SET_RANGE,(gint)(number+0.5),0);
+}
+static void value_init(AtkValueIface *iface) {
+    iface->get_value_and_text=slider_read;
+    iface->get_range=slider_range;
+    iface->get_increment=slider_increment;
+    iface->set_value=slider_set;
+}
+typedef GooAccessible GooSlider;
+typedef GooAccessibleClass GooSliderClass;
+G_DEFINE_TYPE_WITH_CODE(GooSlider,goo_slider,goo_accessible_get_type(),G_IMPLEMENT_INTERFACE(ATK_TYPE_VALUE,value_init))
+static void goo_slider_init(GooSlider *o) { (void)o; }
+static void goo_slider_class_init(GooSliderClass *cls) { (void)cls; }
 
 static AtkObject *live_root;
 // SDL owns channel lifetimes. ATK owns a single application root and dispatch context.
@@ -129,6 +236,14 @@ static AtkRole role_for(int role) {
     switch(role) {
     case GOO_CHECKBOX:return ATK_ROLE_CHECK_BOX;
     case GOO_RADIO:return ATK_ROLE_RADIO_BUTTON;
+    case GOO_COMBOBOX:return ATK_ROLE_COMBO_BOX;
+    case GOO_TEXTBOX:return ATK_ROLE_ENTRY;
+    case GOO_PASSWORD:return ATK_ROLE_PASSWORD_TEXT;
+    case GOO_TAB:return ATK_ROLE_PAGE_TAB;
+    case GOO_TREE_ITEM:return ATK_ROLE_TREE_ITEM;
+    case GOO_SLIDER:return ATK_ROLE_SLIDER;
+    case GOO_OPTION:return ATK_ROLE_LIST_ITEM;
+    case GOO_MENU_ITEM:return ATK_ROLE_MENU_ITEM;
 #if ATK_CHECK_VERSION(2,56,0)
     case GOO_SWITCH:return ATK_ROLE_SWITCH;
 #else
@@ -139,8 +254,66 @@ static AtkRole role_for(int role) {
 }
 static void detach(GooAccessible *item) {
     item->channel=NULL;
+    g_clear_pointer(&item->value,g_free);
+    item->length=item->caret=item->anchor=0;
     atk_object_set_parent(ATK_OBJECT(item),NULL);
     atk_object_notify_state_change(ATK_OBJECT(item),ATK_STATE_DEFUNCT,TRUE);
+}
+static void text_delta(GooAccessible *item,const gchar *old) {
+    const gchar *now=item->value;
+    const gchar *left=old+strlen(old),*right=now+strlen(now);
+    gint offset=0;
+    while (*old && g_utf8_get_char(old)==g_utf8_get_char(now)) {
+        old=g_utf8_next_char(old);
+        now=g_utf8_next_char(now);
+        ++offset;
+    }
+    while (left>old && right>now) {
+        const gchar *a=g_utf8_prev_char(left),*b=g_utf8_prev_char(right);
+        if (g_utf8_get_char(a)!=g_utf8_get_char(b)) break;
+        left=a;
+        right=b;
+    }
+    if (left>old) {
+        gchar *removed=g_strndup(old,left-old);
+        g_signal_emit_by_name(item,"text-remove",offset,(gint)g_utf8_strlen(removed,-1),removed);
+        g_free(removed);
+    }
+    if (right>now) {
+        gchar *inserted=g_strndup(now,right-now);
+        g_signal_emit_by_name(item,"text-insert",offset,(gint)g_utf8_strlen(inserted,-1),inserted);
+        g_free(inserted);
+    }
+}
+static void update_value(GooAccessible *item,const GooControl *r,gboolean retain) {
+    if (r->role!=GOO_TEXTBOX && r->role!=GOO_SLIDER) return;
+    const gchar *value=r->value ? r->value : "";
+    gboolean changed=g_strcmp0(item->value,value)!=0;
+    gchar *old=item->value;
+    if (changed) {
+        item->value=g_utf8_make_valid(value,-1);
+        item->length=g_utf8_strlen(item->value,-1);
+    }
+    if (r->role==GOO_SLIDER) {
+        gboolean moved=item->current!=r->current;
+        item->current=r->current;
+        item->maximum=r->maximum;
+        if (changed) g_free(old);
+        if (retain && (moved || changed)) g_signal_emit_by_name(item,"value-changed",(gdouble)item->current,item->value);
+        return;
+    }
+    gint bytes=strlen(item->value);
+    gint old_caret=item->caret,old_anchor=item->anchor;
+    item->caret=g_utf8_strlen(item->value,CLAMP(r->caret,0,bytes));
+    item->anchor=g_utf8_strlen(item->value,CLAMP(r->anchor,0,bytes));
+    if (changed) {
+        if (retain) text_delta(item,old);
+        g_free(old);
+    }
+    if (!retain) return;
+    if (item->caret!=old_caret) g_signal_emit_by_name(item,"text-caret-moved",item->caret);
+    if ((item->anchor!=item->caret || old_anchor!=old_caret) && (old_anchor!=item->anchor || item->caret!=old_caret))
+        g_signal_emit_by_name(item,"text-selection-changed");
 }
 static void rebuild(GooLiveChannel *ch,GArray *rows,uint64_t version) {
     GooContainer *live_window=ch->window;
@@ -162,7 +335,8 @@ static void rebuild(GooLiveChannel *ch,GArray *rows,uint64_t version) {
             g_object_ref(o);
             g_hash_table_remove(by_id,r->id);
         } else {
-            o=g_object_new(goo_accessible_get_type(),NULL);
+            GType type=r->role==GOO_TEXTBOX ? goo_entry_get_type() : r->role==GOO_SLIDER ? goo_slider_get_type() : goo_accessible_get_type();
+            o=g_object_new(type,NULL);
             o->id=g_strdup(r->id);
             atk_object_set_accessible_id(ATK_OBJECT(o),r->id);
             atk_object_set_role(ATK_OBJECT(o),role);
@@ -176,6 +350,7 @@ static void rebuild(GooLiveChannel *ch,GArray *rows,uint64_t version) {
             atk_object_set_name(ATK_OBJECT(o),r->name);
         int changed=o->flags^r->flags;
         o->flags=r->flags;
+        update_value(o,r,retain);
         if (retain && changed) for (guint j=0;j<G_N_ELEMENTS(state_map);j++)
             if (changed&state_map[j].bit)
                 atk_object_notify_state_change(ATK_OBJECT(o),state_map[j].state,!!(o->flags&state_map[j].bit));
@@ -212,6 +387,7 @@ static void free_row(gpointer ptr) {
     GooControl *r=ptr;
     g_free((void*)r->id);
     g_free((void*)r->name);
+    g_free((void*)r->value);
 }
 void goo_live_update(void *opaque,const GooControl *items,size_t count,uint64_t version) {
     GooLiveChannel *ch=opaque;
@@ -219,7 +395,10 @@ void goo_live_update(void *opaque,const GooControl *items,size_t count,uint64_t 
     GArray *rows=g_array_sized_new(FALSE,FALSE,sizeof(GooControl),count);
     g_array_set_clear_func(rows,free_row);
     for (size_t i=0;i<count;i++) {
-        GooControl copy={g_strdup(items[i].id),g_strdup(items[i].name),items[i].role,items[i].flags};
+        GooControl copy=items[i];
+        copy.id=g_strdup(copy.id);
+        copy.name=g_strdup(copy.name);
+        copy.value=copy.role==GOO_TEXTBOX || copy.role==GOO_SLIDER ? g_strdup(copy.value) : NULL;
         g_array_append_val(rows,copy);
     }
     g_mutex_lock(&ch->pending_lock);

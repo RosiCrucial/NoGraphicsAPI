@@ -1,6 +1,7 @@
 #pragma once
 #include <SDL3/SDL.h>
 #include "display.h"
+#include "../petafab/mesh.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -22,6 +23,7 @@ struct SceneOutline;
 namespace goo_scene {
     using Json = nlohmann::json;
 
+    using petafab::MeshView;
     struct LinePaint;
     struct Line
     {
@@ -97,6 +99,9 @@ namespace goo_scene {
         bool rtl = false, shaped_text = false, text_end = false;
         bool searchable = true;
         bool read_only = false, masked = false;
+        unsigned char declared_role = 0;
+        bool roving = false;
+        int value_now = -1;
         std::string input_alignment, input_pattern;
         bool observe_input_focus = false;
         bool editing_model = false, document_no_wrap = false, paste_images = false;
@@ -382,6 +387,16 @@ namespace goo_scene {
         i.shaped_text=obj.value("shapeText",false);
         i.text_end=obj.value("textEnd",false);
         i.rtl=obj.value("rtl",false);
+        if (i.action && obj.contains("role")) {
+            decltype(i.id) role;
+            if (!string(obj,"role",role)) return false;
+            i.declared_role = foil_input::roleIndex(role.c_str()) + 1;
+            i.roving = foil_input::roving(role.c_str());
+            if (role == "slider" && i.kind != "slider" && obj.contains("valueNow")) {
+                if (!scroll_integer(obj,"maximum",i.maximum) || !scroll_integer(obj,"valueNow",i.value_now) ||
+                    i.maximum < 1 || i.value_now > i.maximum) return false;
+            }
+        }
         if (auto name=obj.find("accessibleName"); name!=obj.end()) {
             if (!name->is_string()) return false;
             i.accessible_name=name->template get<std::string>();

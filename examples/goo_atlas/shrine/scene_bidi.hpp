@@ -93,36 +93,50 @@ struct ShapedLines {
     ShapedLine shape(SceneFonts& fonts, FT_Face base, const char* text, size_t size, int pixels, bool rtl);
 };
 
+// Resolve a whole editing cluster before splitting runs by face. Selecting
+// the digit and its enclosing keycap separately loses the keycap's advance.
+static bool covers_cluster(FT_Face face, const FriBidiChar* text, size_t length) {
+    if (!face) return false;
+    for (size_t i=0;i<length;++i) {
+        const FriBidiChar cp=text[i];
+        if (cp==0x200c || cp==0x200d || (cp>=0xfe00 && cp<=0xfe0f) || (cp>=0xe0100 && cp<=0xe01ef)) continue;
+        if (!FT_Get_Char_Index(face,cp)) return false;
+    }
+    return true;
+}
+
+static FT_Face cluster_face(SceneFonts& fonts, FT_Face base, const FriBidiChar* text, size_t length) {
+    fonts.resolve_glyph(base,text[0]=='\t' ? ' ' : text[0]);
+    if (length==1) return base;
+    for (size_t i=1;i<length;++i) {
+        if (text[i]!=0xfe0f && text[i]!=0x20e3 && (text[i]<0x1f3fb || text[i]>0x1f3ff)) continue;
+        FT_Face emoji=fonts.fallback_face(foil_input::emojiFace);
+        if (covers_cluster(emoji,text,length)) return emoji;
+        break;
+    }
+    if (covers_cluster(base,text,length)) return base;
+    for (int i=0;i<foil_input::fallbackCount;++i) {
+        FT_Face face=fonts.fallback_face(i);
+        if (face!=base && covers_cluster(face,text,length)) return face;
+    }
+    return base;
+}
+
 inline ShapedLine ShapedLines::shape(SceneFonts& fonts, FT_Face base, const char* text, size_t size, int pixels, bool rtl) {
     ++shape_count;
     ShapedLine out;
     if (!size) { out.stops.emplace_back(0,0); return out; }
     std::vector<FriBidiChar> chars;
     std::vector<size_t> bytes,graphemes{0};
-    std::vector<FT_Face> faces;
     utf8proc_int32_t state=0,prior=0;
-    size_t cluster=0;
     for (size_t at=0;at<size;) {
         utf8proc_int32_t cp;
         auto length=utf8proc_iterate(reinterpret_cast<const uint8_t*>(text+at),size-at,&cp);
         if (length<=0) {cp=0xfffd;length=1;}
         bool starts=!at || utf8proc_grapheme_break_stateful(prior,cp,&state);
-        if (at && starts) {graphemes.push_back(at);cluster=faces.size();}
+        if (at && starts) graphemes.push_back(at);
         prior=cp;bytes.push_back(at);chars.push_back(cp);
-        FT_Face face=base;
-        if (!starts && (FT_Get_Char_Index(faces.back(),cp) || cp==0x200c || cp==0x200d || cp==0xfe0f))
-            face=faces.back();
-        else {
-            fonts.resolve_glyph(face,cp);
-            // A subset can cover the base letter while lacking its mark.
-            // Keep a cluster in one face whenever the fallback covers both.
-            if (!starts && face!=faces.back()) {
-                size_t k=cluster;
-                while (k<faces.size() && FT_Get_Char_Index(face,chars[k])) ++k;
-                if (k==faces.size()) for (k=cluster;k<faces.size();++k) faces[k]=face;
-            }
-        }
-        faces.push_back(face);at+=length;
+        at+=length;
     }
     bytes.push_back(size);graphemes.push_back(size);
     int n=int(chars.size());
@@ -131,16 +145,21 @@ inline ShapedLine ShapedLines::shape(SceneFonts& fonts, FT_Face base, const char
     FriBidiParType direction=rtl ? FRIBIDI_PAR_RTL : FRIBIDI_PAR_LTR;
     if (!fribidi_log2vis(chars.data(),n,&direction,nullptr,visual.data(),nullptr,levels.data()))
         for (int i=0;i<n;++i) {visual[i]=i;levels[i]=0;}
-    struct Run { int first,last,visual; };
+    struct Run { int first,last,visual; size_t cluster; FT_Face face; };
     std::vector<Run> runs;
-    for (int i=0;i<n;) {
-        int j=i+1;
-        while (j<n && levels[j]==levels[i] && faces[j]==faces[i]) ++j;
-        runs.push_back({i,j,std::min(visual[i],visual[j-1])});i=j;
+    for (int at=0,cluster=0;at<n;++cluster) {
+        int end=at+1;
+        while (bytes[end]<graphemes[cluster+1]) ++end;
+        FT_Face face=cluster_face(fonts,base,chars.data()+at,end-at);
+        if (runs.empty() || runs.back().face!=face || levels[runs.back().first]!=levels[at])
+            runs.push_back({at,end,visual[at],size_t(cluster),face});
+        Run& run=runs.back();
+        run.last=end;
+        for (;at<end;++at) if (visual[at]<run.visual) run.visual=visual[at];
     }
     std::sort(runs.begin(),runs.end(),[](const Run& a,const Run& b){return a.visual<b.visual;});
     for (const auto& run:runs) {
-        FT_Face face=faces[run.first];
+        FT_Face face=run.face;
         hb_font_t* font = font_for(face, pixels);
         if (!font) continue;
         if (!buffer) buffer = hb_buffer_create();
@@ -153,14 +172,11 @@ inline ShapedLine ShapedLines::shape(SceneFonts& fonts, FT_Face base, const char
         // Never split an Indic conjunct into two independently selectable marks.
         unsigned units=0;
         hb_glyph_info_t* input=hb_buffer_get_glyph_infos(buffer,&units);
+        size_t cluster=run.cluster;
         for (unsigned j=0;j<units;++j) {
-            size_t at=input[j].cluster;
-            size_t lo=0,hi=graphemes.size()-1;
-            while (lo+1<hi) {
-                size_t mid=(lo+hi)/2;
-                if (graphemes[mid]<=at) lo=mid; else hi=mid;
-            }
-            input[j].cluster=unsigned(graphemes[lo]);
+            if (input[j].codepoint=='\t') input[j].codepoint=' ';
+            while (graphemes[cluster+1]<=input[j].cluster) ++cluster;
+            input[j].cluster=unsigned(graphemes[cluster]);
         }
         hb_buffer_guess_segment_properties(buffer);hb_shape(font,buffer,nullptr,0);
         unsigned length=0;
@@ -171,7 +187,7 @@ inline ShapedLine ShapedLines::shape(SceneFonts& fonts, FT_Face base, const char
         for (unsigned j=0;j<length;++j) {
             float x=out.width;
             out.glyphs.push_back({face,info[j].codepoint,x+positions[j].x_offset/64.f,-positions[j].y_offset/64.f});
-            out.width+=positions[j].x_advance/64.f;
+            out.width+=positions[j].x_advance*(text[info[j].cluster]=='\t' ? 4.f : 1.f)/64.f;
             if (!clusters.empty() && clusters.back().start==info[j].cluster) clusters.back().x2=out.width;
             else clusters.push_back({info[j].cluster,x,out.width});
         }

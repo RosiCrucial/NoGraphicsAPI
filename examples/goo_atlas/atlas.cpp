@@ -257,7 +257,7 @@ namespace {
         {
             const uint32 count = scene ? scene_slots : demo_slots;
             const char* renderer = SDL_getenv("PETAFAB_TEXT_RENDERER");
-            const bool outlines = scene && renderer && !SDL_strcmp(renderer, "slug");
+            const bool outlines = scene && (!renderer || SDL_strcmp(renderer, "bitmap"));
             heap = create_gpu_heap(device, count * upload_bytes_per_slot + (outlines ? PathStore::storage : 0));
             if (!heap.owner) return false;
             textures = create_texture_heap(device, (scene ? 32 : 16) * 1024 * 1024);

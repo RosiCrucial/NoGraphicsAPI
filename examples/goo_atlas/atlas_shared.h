@@ -23,6 +23,9 @@ static const uint32 atlasPath = 11;
 // Material origin, logical repeat and light angle in fill. Box UV or glyph stroke holds size, map index and press state.
 static const uint32 atlasSurfaceBox = 12;
 static const uint32 atlasSurfaceGlyph = 13;
+// Preserve path UV and band transform. Radius/border carry material dimensions.
+// Page holds 20 bits of band offset, 11 of texture index and the linear-output bit.
+static const uint32 atlasSurfacePath = 14;
 
 struct Quad
 {

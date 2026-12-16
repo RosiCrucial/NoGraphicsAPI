@@ -218,13 +218,22 @@ struct SceneFonts
         return glyph_index;
     }
 
-    const Glyph* get(Atlas& a, Recording& frame, FT_Face f, int size, uint32_t cp)
+    const Glyph* get(Atlas& a, Recording& frame, FT_Face f, int size, uint32_t cp, bool vector = false)
     {
         // Scalar keys are distinct from shaped glyph IDs. Alias fallback glyphs
         // to the resolved face so missing code points share one uploaded mask.
-        const goo_text::Cache::Key key{size_t(f), float(size), cp | 0x80000000u};
+        const goo_text::Cache::Key key{size_t(f), float(size), cp | (vector ? 0xc0000000u : 0x80000000u)};
         if (const Glyph* hit=cached.find(key)) return hit;
         FT_UInt index=resolve_glyph(f,cp);
+        if (vector) {
+            if (const OutlineGlyph* path=outlines.get(a.paths,f,index)) {
+                if (!goo_text::load(f,size,index)) return nullptr;
+                Glyph metric{};
+                metric.advance=float(f->glyph->linearHoriAdvance)/65536.f;
+                metric.outline=uint32(path-outlines.entries)+1;
+                return cached.insert(key,metric);
+            }
+        }
         const Glyph* g=get_index(a,frame,f,size,index);
         return g ? cached.insert(key,*g,true) : nullptr;
     }
@@ -398,9 +407,8 @@ static int image_page(Atlas& atlas, Recording& frame, const std::string& key, bo
 #include "scene_model.hpp"
 struct ScenePainter
 {
-    SceneModels& models;
-    TimelineSemaphore* timeline;
-    uint64 serial;
+    SceneBanks& banks;
+    TimelinePoint next_use;
     goo_scene::View& scene;
     SceneFonts& fonts;
     ShapedLines& shaped_lines;
@@ -456,13 +464,15 @@ struct ScenePainter
     }
 
     void path_quad(uint32 first, float4 b, float ox, float oy, float em, uint32 ink,
-                   float left = -INFINITY, float right = INFINITY)
+                   float left = -INFINITY, float right = INFINITY,
+                   float top = -INFINITY, float bottom = INFINITY)
     {
         if (b.x >= b.z || b.y >= b.w || em <= 0) return;
         const float pad = 1.f / density;
         const float x0 = fmaxf(ox + b.x * em - pad, left), x1 = fminf(ox + b.z * em + pad, right);
         if (x1 <= x0) return;
-        const float y0 = oy - b.w * em - pad, y1 = oy - b.y * em + pad;
+        const float y0 = fmaxf(oy - b.w * em - pad, top), y1 = fminf(oy - b.y * em + pad, bottom);
+        if (y1 <= y0) return;
         const float sx = pathBands / (b.z - b.x), sy = pathBands / (b.w - b.y);
         list.add({.bounds = {x0, y0, x1, y1}, .uv = {(x0-ox)/em, (oy-y0)/em, (x1-ox)/em, (oy-y1)/em},
                   .fill = color(ink), .stroke = {sx, sy, -b.x*sx, -b.y*sy},
@@ -481,9 +491,10 @@ struct ScenePainter
         if (item.input_alignment=="right") x=item.x+item.w-(x-item.x)-measured;
         else if (item.input_alignment=="center") x=item.x+(item.w-measured)*.5f;
         float left=item.x+left_inset+2,right=item.x+item.w-right_inset-2;
+        const goo_scene::View::Selection selection=scene.paint_selection();
         float caret=0;
         float best=-1;
-        for (auto [offset,position]:shaped.stops) if (offset==scene.caret) {
+        for (auto [offset,position]:shaped.stops) if (offset==selection.caret) {
             float candidate=position*advance_scale;
             float distance=scene.caret_affinity ? std::abs(x+candidate-scene.scroll_x-*scene.caret_affinity) : 0;
             if (best<0 || distance<best) {best=distance;caret=candidate;}
@@ -500,7 +511,7 @@ struct ScenePainter
             auto& stops=scene.input_stops[item.id];
             for (auto [offset,pos]:shaped.stops) stops.emplace_back(offset,x+pos*advance_scale);
             if (editing) for (auto& seg:shaped.segments) {
-                if (seg.first<std::min(scene.caret,scene.anchor) || seg.last>std::max(scene.caret,scene.anchor)) continue;
+                if (seg.first<SDL_min(selection.caret,selection.anchor) || seg.last>SDL_max(selection.caret,selection.anchor)) continue;
                 float a=std::max(left,x+seg.left*advance_scale),b=std::min(right,x+seg.right*advance_scale);
                 if (b>a) box(list,a,base-item.size,b-a,item.size*1.18f,0xc5d9ec);
             }
@@ -549,13 +560,14 @@ struct ScenePainter
         const float mask = item.surface_ink ? float(foil_input::mask(target)) : target;
         const int pixels = int(fminf(448.f, fmaxf(1.f, roundf(mask))));
         const float scale = item.size / float(pixels);
+        const goo_scene::View::Selection selection=scene.paint_selection();
         goo_text::Run& glyphs = fonts.run;
         glyphs.begin(int(text.size()));
         for (size_t at = 0; at < text.size();)
         {
             size_t end = goo_scene::next(text, at);
             const auto cp = item.masked && !plain ? 0x2022u : codepoint(text, at, end);
-            const Glyph* g = fonts.get(atlas, frame, face, pixels, cp);
+            const Glyph* g = fonts.get(atlas, frame, face, pixels, cp, atlas.paths.bands.cpu && !item.shimmer_ms);
             if (!g)
                 return false;
             glyphs.add(int(at), g, scale, end == text.size() ? 0 : item.spacing);
@@ -570,7 +582,7 @@ struct ScenePainter
             right -= std::min(3.f, item.w / 2);
             if (editing)
             {
-                const float cursor = glyphs.cursor(x,ratio,scene.caret);
+                const float cursor = glyphs.cursor(x,ratio,selection.caret);
                 scene.scroll_x = std::max(0.f, std::min(scene.scroll_x, cursor - left));
                 scene.scroll_x = std::max(scene.scroll_x, cursor - right + 2);
                 scene.selection_fits = item.spacing >= 0 && scene.scroll_x == 0 && x >= left && x + glyphs.measured * ratio <= right - 2;
@@ -591,7 +603,7 @@ struct ScenePainter
             {
                 stops.emplace_back(placed.byte, cursor);
                 float end = cursor + placed.advance * ratio;
-                if (editing && placed.byte >= std::min(scene.caret, scene.anchor) && placed.byte < std::max(scene.caret, scene.anchor))
+                if (editing && placed.byte >= SDL_min(selection.caret,selection.anchor) && placed.byte < SDL_max(selection.caret,selection.anchor))
                     clipped_rect(cursor, base - item.size, end, item.size * 1.18f, item.surface_ink ? 0x263ea5 : 0xc5d9ec);
                 cursor = end;
             }
@@ -627,7 +639,14 @@ struct ScenePainter
         for (const auto& placed : glyphs)
         {
             const auto& g = *placed.glyph;
-            if (g.w && g.h)
+            if (g.outline) {
+                const OutlineGlyph& path = fonts.outlines.entries[g.outline-1];
+                path_quad(path.first, path.bounds, x, base, item.size,
+                          uint32(ink_override >= 0 ? ink_override : item.ink >= 0 ? item.ink : 0),
+                          clip_to_box ? left : -unbounded, clip_to_box ? right : unbounded,
+                          clip_to_box ? item.y : -unbounded, clip_to_box ? item.y + item.h : unbounded);
+            }
+            else if (g.w && g.h)
             {
                 const float gx = x + float(g.left) * scale, gy = base - float(g.top) * scale;
                 const float xl = std::max(gx, clip_to_box ? left : -unbounded), xr = std::min(gx + g.w * scale, clip_to_box ? right : unbounded);
@@ -654,7 +673,7 @@ struct ScenePainter
         {
             float cursor = x;
             for (const auto& [offset, position] : scene.input_stops[item.id])
-                if (offset == scene.caret)
+                if (offset == selection.caret)
                 {
                     cursor = position;
                     break;
@@ -679,13 +698,13 @@ struct ScenePainter
         doc.visible = SDL_max(1, int((item.h-(base_area ? 18.f : 12.f))/doc.pitch));
         std::string composing;
         const std::string* source=&item.value;
-        int caret = int(scene.caret);
+        const goo_scene::View::Selection selection=scene.paint_selection();
+        int caret = int(selection.caret), anchor = int(selection.anchor);
         if (focus && !scene.preedit.empty()) {
             int start=int(SDL_min(scene.caret,scene.anchor));
             composing=item.value;
             composing.replace(start,SDL_max(scene.caret,scene.anchor)-start,scene.preedit);
             source=&composing;
-            caret=start+int(scene.preedit.size());
         }
         const int n=int(source->size());
         bool changed = doc.shaped!=item.shaped_text || doc.rtl!=item.rtl || doc.fold_version!=item.fold_version ||
@@ -803,17 +822,17 @@ struct ScenePainter
                 if (!doc.visual(row))
                     for (size_t j=0;j<run.stops.size();++j)
                         doc.record(row,start+int(run.stops[j].first),run.stops[j].second*scale);
-                if (focus && scene.preedit.empty() && scene.anchor!=scene.caret) {
+                if (focus && anchor!=caret) {
                     for (const ShapedLine::Segment& seg:run.segments)
-                        if (start+seg.first>=SDL_min(scene.anchor,scene.caret) && start+seg.last<=SDL_max(scene.anchor,scene.caret))
+                        if (start+int(seg.first)>=SDL_min(anchor,caret) && start+int(seg.last)<=SDL_max(anchor,caret))
                             box(list,doc.x+seg.left*scale,top,(seg.right-seg.left)*scale,doc.pitch,0xc5d9ec);
                 }
                 if (!bidi_line(item,*source,face,doc.x,base,-1,false,0,0,true,-1,&run)) return false;
             }
 #endif
-            if (!directional && focus && scene.preedit.empty()) {
-                int lo=SDL_max(start,int(SDL_min(scene.caret,scene.anchor)));
-                int hi=SDL_min(end,int(SDL_max(scene.caret,scene.anchor)));
+            if (!directional && focus && anchor!=caret) {
+                int lo=SDL_max(start,SDL_min(caret,anchor));
+                int hi=SDL_min(end,SDL_max(caret,anchor));
                 if (hi>lo) box(list,doc.x+doc.pos_x(row,lo),top,doc.pos_x(row,hi)-doc.pos_x(row,lo),doc.pitch,0xc5d9ec);
             }
             for (const auto& span:item.annotations) {
@@ -971,7 +990,9 @@ struct ScenePainter
             if (!rect.width || !rect.height) continue;
             if (cmd.op == Op::image && i.style == "model")
             {
-                const ModelGeometry* mesh = models.resolve(atlas.device, i.value.c_str(), serial, timeline);
+                const goo_scene::MeshView* source = scene.mesh ? scene.mesh(scene.workspace, i.id.c_str()) : nullptr;
+                const ModelGeometry* mesh = banks.resolve(atlas.device, i.value.c_str(), next_use, source);
+                if (source && !mesh) return false;
                 if (mesh)
                 {
                     const Scissor bounds = scissor(visible);
@@ -1106,7 +1127,13 @@ struct ScenePainter
                     // Decorate coverage after layout. Selection rectangles, carets and ordinary labels are untouched.
                     for (size_t j = first; j < list.items.size(); ++j) {
                         Quad& q = list.items[j];
-                        if (i.surface_ink && q.textured == atlasGlyph) {
+                        if (i.surface_ink && q.textured == atlasPath) {
+                            q.textured = atlasSurfacePath;
+                            q.fill = pose;
+                            q.radius = i.w;
+                            q.border = i.h;
+                            q.page |= uint32(page) << 20 | (index < 0 ? 0x80000000u : 0u);
+                        } else if (i.surface_ink && q.textured == atlasGlyph) {
                             q.textured = atlasSurfaceGlyph;
                             q.fill = pose;
                             q.stroke = info;
@@ -1289,7 +1316,7 @@ struct SceneWindow
     EmbeddedColumn column;
     bool dirty = true, closed = false;
 
-    bool open(FT_Face face, const char* route)
+    bool open(FT_Face face, const char* route, void* application)
     {
         if (!chain || !frames.open(face, true)) return false;
         const char* report = getenv("PETAFAB_PERF_REPORT");
@@ -1327,7 +1354,7 @@ struct SceneWindow
             }
         }
         if (trace_present && native.wayland_surface) trace_present(native.display, native.wayland_surface, 0);
-        if (!view.open_source(route) || !view.resize(win) || FT_Init_FreeType(&fonts.library))
+        if (!view.open_source(route, application) || !view.resize(win) || FT_Init_FreeType(&fonts.library))
         {
             fprintf(stderr, "Failed to open prepared scene or initial frame.\n");
             return false;
@@ -1532,7 +1559,7 @@ struct SceneWindow
                 const goo_scene::Item& item = *run.model;
                 const float sx = float(target.extent.x) / view.width, sy = float(target.extent.y) / view.height;
                 const Viewport viewport{item.x*sx, item.y*sy, item.w*sx, item.h*sy};
-                if (!models.prepare(device, cmd, target.extent, {frames.timeline, submitted}) ||
+                if (!models.prepare(device, cmd, target.extent, {frames.timeline, submitted}, *run.geometry) ||
                     !models.draw_model(cmd, data, target.render_view, *run.geometry, item, viewport, run.clip, run.turns)) return false;
                 begin_render_pass(cmd, {.colors={{.render_view=target.render_view, .load=LoadOp::load}}});
                 bind_pso(cmd, pso);
@@ -1548,7 +1575,7 @@ struct SceneWindow
         return true;
     }
 
-    bool render(PSO* pso, SamplerDescriptorHeap* samplers)
+    bool render(PSO* pso, SamplerDescriptorHeap* samplers, SceneBanks& banks)
     {
         if ((view.ticking && next_tick && SDL_GetTicksNS() >= next_tick) || (view.wake_at_ms && SDL_GetTicks() >= view.wake_at_ms))
         {
@@ -1615,7 +1642,8 @@ struct SceneWindow
         BumpAllocator data(frames.slots[slot], get_device_caps(device).root_alignment);
         Recording recording{ cmd, data };
         column.visible = false;
-        ScenePainter paint{ models, timeline, submitted + 1, view, fonts, shaped_lines, column, atlas, recording, win, {}, density,
+        ++banks.frame;
+        ScenePainter paint{ banks, {.semaphore=timeline,.value=submitted+1}, view, fonts, shaped_lines, column, atlas, recording, win, {}, density,
                             target.extent.x, target.extent.y, {} };
         const bool ok = encode(cmd, data, target, paint, pso, samplers);
         if (!ok) fprintf(stderr, "Window %u paint failed: %d/%d pages, %zu glyphs, %zu quads, %u upload bytes.\n",
@@ -1671,8 +1699,60 @@ void close_scene(SceneWindow*& window)
     SDL_DestroyWindow(win);
 }
 
-bool run_scenes(SceneWindow** windows, PSO* pso, SamplerDescriptorHeap* samplers)
+struct SceneApplication
 {
+    SceneBanks banks;
+    Uint32 inspect_wake = 0;
+    void (*inspect)(void*) = nullptr;
+    void* module = nullptr;
+    void* shared = nullptr;
+    void (*close)(void*) = nullptr;
+    LinuxWindow peers[2]{};
+
+    bool open()
+    {
+        if (!SDL_getenv("PETAFAB_SHARE_MODELS")) return true;
+        const char* path = SDL_getenv("GOO_WINDOW_DRIVER");
+        if (!path || !(module = dlopen(path, RTLD_NOW | RTLD_LOCAL))) return false;
+        using Create = void* (*)();
+        Create create = reinterpret_cast<Create>(dlsym(module, "goo_application_open"));
+        close = reinterpret_cast<decltype(close)>(dlsym(module, "goo_application_close"));
+        if (!create || !close || !(shared = create())) return false;
+        using Observe = Uint32 (*)(void*, void*, petafab::MeshProbe);
+        Observe observe = reinterpret_cast<Observe>(dlsym(module, "goo_application_memory_v2"));
+        inspect = reinterpret_cast<decltype(inspect)>(dlsym(module, "goo_application_sample"));
+        if (observe && inspect) inspect_wake = observe(shared, &banks, SceneBanks::inspect);
+        return true;
+    }
+
+    ~SceneApplication()
+    {
+        if (shared) close(shared);
+        if (module) dlclose(module);
+    }
+
+    bool attach(SceneWindow** windows, int slot, FT_Face face, const char* route)
+    {
+        SceneWindow& parent = *windows[1 - slot];
+        SDL_Window* win = SDL_CreateWindow(SDL_GetWindowTitle(parent.win), int(width), int(height),
+                                           SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if (!win) return false;
+        LinuxWindow& peer = peers[slot];
+        if (!init_linux_window(peer, win))
+        {
+            SDL_DestroyWindow(win);
+            return false;
+        }
+        SDL_StartTextInput(win);
+        Device* device = parent.device;
+        windows[slot] = new SceneWindow{device, win, peer, create_swapchain(device, peer), {device}};
+        return windows[slot]->open(face, route, shared);
+    }
+};
+
+bool run_scenes(SceneWindow** windows, PSO* pso, SamplerDescriptorHeap* samplers, SceneApplication& application, FT_Face face, const char* second)
+{
+    SceneBanks& banks = application.banks;
     while (windows[0] || windows[1])
     {
         const Uint64 now = SDL_GetTicksNS();
@@ -1695,6 +1775,18 @@ bool run_scenes(SceneWindow** windows, PSO* pso, SamplerDescriptorHeap* samplers
         }
         if (received)
         {
+            // A resource observation belongs to the device owner, never a window update.
+            if (application.inspect_wake && event.type == application.inspect_wake)
+            {
+                application.inspect(application.shared);
+                continue;
+            }
+            if (application.shared && second && (!windows[0] || !windows[1]) && event.type == SDL_EVENT_KEY_DOWN &&
+                !event.key.repeat && event.key.key == SDLK_N && (event.key.mod & SDL_KMOD_CTRL))
+            {
+                if (!application.attach(windows, windows[0] ? 1 : 0, face, second)) return false;
+                continue;
+            }
             SDL_Window* target = SDL_GetWindowFromEvent(&event);
             for (int i = 0; i < 2; ++i)
             {
@@ -1726,12 +1818,13 @@ bool run_scenes(SceneWindow** windows, PSO* pso, SamplerDescriptorHeap* samplers
             if (!w) continue;
             if (w->closed)
             {
+                banks.detach(w->frames.timeline);
                 close_scene(windows[i]);
             }
             else
             {
                 const Uint64 time = SDL_GetTicksNS();
-                if (w->deadline(time) <= time && !w->render(pso, samplers)) return false;
+                if (w->deadline(time) <= time && !w->render(pso, samplers, banks)) return false;
             }
         }
     }
@@ -1742,24 +1835,14 @@ bool scene_loop(Device* device, SDL_Window* win, LinuxWindow& native, FT_Face fa
                 SamplerDescriptorHeap* samplers, const char* second)
 {
     SceneWindow* windows[2]{new SceneWindow{device, win, native, get_swapchain(device), {device}}, nullptr};
-    LinuxWindow peer{};
-    SDL_Window* other = nullptr;
-    bool ok = windows[0]->open(face, nullptr);
-    if (ok && second)
+    SceneApplication application;
+    bool ok = application.open() && windows[0]->open(face, nullptr, application.shared);
+    if (ok && second) ok = application.attach(windows, 1, face, second);
+    if (ok) ok = run_scenes(windows, pso, samplers, application, face, second);
+    for (SceneWindow*& w : windows) if (w)
     {
-        other = SDL_CreateWindow(SDL_GetWindowTitle(win), int(width), int(height),
-                                 SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-        ok = other && init_linux_window(peer, other);
-        if (ok)
-        {
-            SDL_StartTextInput(other);
-            windows[1] = new SceneWindow{device, other, peer, create_swapchain(device, peer), {device}};
-            other = nullptr;
-            ok = windows[1]->open(face, second);
-        }
+        application.banks.detach(w->frames.timeline);
+        close_scene(w);
     }
-    if (ok) ok = run_scenes(windows, pso, samplers);
-    if (other) SDL_DestroyWindow(other);
-    for (SceneWindow*& w : windows) if (w) close_scene(w);
     return ok;
 }

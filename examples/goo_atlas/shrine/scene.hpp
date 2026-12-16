@@ -91,7 +91,10 @@ namespace goo_scene {
         bool live_started = false;
         Uint32 live_wake=0;
         uint64_t live_version=0;
-        struct AccessibleRow { std::string id,name; int role,flags; };
+        struct AccessibleRow {
+            decltype(Item::id) id, name, value;
+            int role, flags, anchor, caret, current, maximum;
+        };
         std::vector<AccessibleRow> accessible_rows;
         static int wake_accessibility(void* data) {
             SDL_Event e{};
@@ -100,27 +103,46 @@ namespace goo_scene {
         }
         static int accessible_role(const Item& i) {
             using Role = foil_input::Role;
-            const int kind = foil_input::roleIndex(i.kind.c_str());
-            switch (Role(int(foil_input::semantic(kind, kind, i.editable(), foil_input::silent(i.interaction.c_str()))))) {
+            const char* name=i.kind.c_str();
+            const bool option=foil_input::option(name);
+            // Calendar cells and time segments can be named actions even when their parent owns Tab.
+            if (!foil_input::expose(i.tab_entry,foil_input::exclusive(name),i.roving || option,i.action,foil_input::checked(name),i.editable())
+                && (!i.action || accessible_label(i).empty())) return -1;
+            const int kind=foil_input::roleIndex(name);
+            const int role=i.declared_role ? i.declared_role-1 : (option ? int(Role::role_option)-1 : kind);
+            switch (Role(int(foil_input::semantic(kind,role,i.editable(),foil_input::silent(i.interaction.c_str()))))) {
                 case Role::role_button: return i.kind == "button" ? GOO_BUTTON : -1;
                 case Role::role_checkbox: return GOO_CHECKBOX;
                 case Role::role_radio: return GOO_RADIO;
                 case Role::role_switch: return GOO_SWITCH;
+                case Role::role_tab: return GOO_TAB;
+                case Role::role_treeitem: return GOO_TREE_ITEM;
+                case Role::role_option: return GOO_OPTION;
+                case Role::role_menuitem: return GOO_MENU_ITEM;
+                case Role::role_slider: return GOO_SLIDER;
+                case Role::role_combobox: return GOO_COMBOBOX;
+                case Role::role_textbox: return i.sensitive || i.masked || foil_input::segmented(name) ? GOO_PASSWORD : GOO_TEXTBOX;
                 default: return -1;
             }
         }
         static const std::string& accessible_label(const Item& i) {
             if (!i.accessible_name.empty()) return i.accessible_name;
+            if (i.label.empty() && i.editable()) return i.placeholder;
             if (!i.label.empty() || i.lines.empty()) return i.label;
             return i.lines.front().text;
         }
         int accessible_flags(const Item& i,bool window_focused) const {
             Rect visible=Rect{i.x,i.y,i.w,i.h}.intersect({0,0,float(width),float(height)});
             if (i.clip) visible=visible.intersect(*i.clip);
-            return (i.enabled && i.action && (!i.boolean_input() || !inputs_locked) ? GOO_ENABLED : 0) |
+            const bool check=foil_input::checked(i.kind.c_str());
+            const bool editable=i.editable() && !i.read_only && !inputs_locked;
+            return (i.enabled && i.action && (!inputs_locked || (!check && !i.maximum)) ? GOO_ENABLED : 0) |
                    (visible.w>0 && visible.h>0 ? GOO_SHOWING : 0) |
                    (window_focused && i.id==focus ? GOO_FOCUSED : 0) |
-                   (i.value=="true" ? GOO_CHECKED : 0) | (i.value=="mixed" ? GOO_MIXED : 0);
+                   (check && i.value=="true" ? GOO_CHECKED : 0) | (check && i.value=="mixed" ? GOO_MIXED : 0) |
+                   (i.roving && i.tab_entry ? GOO_SELECTED : 0) | (i.expanded ? GOO_EXPANDED : 0) |
+                   (editable ? GOO_EDITABLE : 0) | (i.multiline() ? GOO_MULTILINE : 0) |
+                   (foil_input::picker(i.kind.c_str()) ? GOO_PICKER : 0);
         }
         void sync_accessibility() {
             if (!live_channel) return;
@@ -136,14 +158,28 @@ namespace goo_scene {
                 const int role=accessible_role(i);
                 if (role<0) continue;
                 const int flags=accessible_flags(i,has_focus);
-                const auto& name=accessible_label(i);
+                const decltype(i.id)& name=accessible_label(i);
+                const char* value=role==GOO_TEXTBOX || role==GOO_SLIDER ? i.value.c_str() : "";
+                const bool selection=role==GOO_TEXTBOX && focus==i.id;
+                const int start=selection ? int(anchor) : 0;
+                const int end=selection ? int(caret) : 0;
+                const int current=role==GOO_SLIDER ? (i.value_now>=0 ? i.value_now : SDL_atoi(value)) : 0;
                 if (index>=accessible_rows.size()) {
-                    accessible_rows.push_back({i.id,name,role,flags});
+                    accessible_rows.push_back({i.id,name,value,role,flags,start,end,current,i.maximum});
                     changed=true;
                 } else {
-                    auto& row=accessible_rows[index];
-                    if (row.id!=i.id || row.name!=name || row.role!=role || row.flags!=flags) {
-                        row={i.id,name,role,flags};
+                    AccessibleRow& row=accessible_rows[index];
+                    if (row.id!=i.id || row.name!=name || row.role!=role || row.flags!=flags || row.value!=value ||
+                        row.anchor!=start || row.caret!=end || row.current!=current || row.maximum!=i.maximum) {
+                        row.id=i.id;
+                        row.name=name;
+                        if (row.value!=value) row.value=value;
+                        row.role=role;
+                        row.flags=flags;
+                        row.anchor=start;
+                        row.caret=end;
+                        row.current=current;
+                        row.maximum=i.maximum;
                         changed=true;
                     }
                 }
@@ -153,7 +189,8 @@ namespace goo_scene {
             accessible_rows.resize(index);
             std::vector<GooControl> rows;
             rows.reserve(index);
-            for (const auto& r:accessible_rows) rows.push_back({r.id.c_str(),r.name.c_str(),r.role,r.flags});
+            for (const AccessibleRow& r:accessible_rows)
+                rows.push_back({r.id.c_str(),r.name.c_str(),r.role,r.flags,r.value.c_str(),r.anchor,r.caret,r.current,r.maximum});
             goo_live_update(live_channel,rows.data(),rows.size(),++live_version);
         }
         bool handle_accessibility(bool& redraw) {
@@ -161,16 +198,31 @@ namespace goo_scene {
             GooControlAction a{};
             while (goo_live_take(live_channel,&a)) {
                 if (!goo_live_enabled(live_channel) || a.version!=live_version || a.index>=accessible_rows.size()) continue;
-                const auto& row=accessible_rows[a.index];
+                const AccessibleRow& row=accessible_rows[a.index];
                 for (Item& i:items) if (i.id==row.id) {
-                    const auto flags=accessible_flags(i,true);
+                    const int flags=accessible_flags(i,true);
                     if (row.role==accessible_role(i) && accessible_label(i)==row.name &&
                         (!modal || i.modal) && (flags&(GOO_ENABLED|GOO_SHOWING))==(GOO_ENABLED|GOO_SHOWING)) {
+                        const int role=row.role;
                         keyboard_focus_ring = true;
                         focus_on(&i);
                         redraw=true;
-                        if (!primary_action(i)) return false;
-                        sync_accessibility();
+                        if (a.op==GOO_SET_SELECTION && role==GOO_TEXTBOX && a.begin>=0 && a.end>=0 &&
+                            size_t(a.begin)<=i.value.size() && size_t(a.end)<=i.value.size()) {
+                            anchor=a.begin;
+                            caret=a.end;
+                            caret_affinity.reset();
+                            caret_upstream=false;
+                        } else if (a.op==GOO_SET_RANGE && role==GOO_SLIDER && a.begin>=0 && a.begin<=i.maximum) {
+                            char value[16];
+                            SDL_itoa(a.begin,value,10);
+                            if (i.kind=="slider") {
+                                if (!set_input(i,value)) return false;
+                            } else if (!request({{"type","input"},{"id",i.id},{"value",value}})) return false;
+                        } else if (a.op==GOO_PRESS && role!=GOO_TEXTBOX && role!=GOO_PASSWORD && role!=GOO_SLIDER) {
+                            if (!primary_action(i)) return false;
+                        }
+                        if (!report_input_focus(false) || !report_editor_selection()) return false;
                     }
                     break;
                 }
@@ -336,6 +388,13 @@ namespace goo_scene {
         float pointer_x = 0, pointer_y = 0, drag_left = 0, drag_top = 0;
         SDL_Keycode armed_key = SDLK_UNKNOWN;
         size_t caret = 0, anchor = 0;
+        struct Selection { size_t caret, anchor; };
+        Selection composition{};
+        Selection paint_selection() const {
+            if (preedit.empty()) return {caret, anchor};
+            size_t start = SDL_min(caret, anchor);
+            return {start + composition.caret, start + composition.anchor};
+        }
         DocumentCache documents;
         float scroll_x = 0;
         std::optional<float> caret_affinity;
@@ -359,6 +418,8 @@ namespace goo_scene {
         bool (*workspace_step)(void*, const Json*, Json*, decltype(items)*, decltype(panes)*, Item*, size_t) = nullptr;
         bool (*surface_take)(void*, const Surface*, Command*) = nullptr;
         void (*surface_finish)(void*, bool) = nullptr;
+        const MeshView* (*mesh)(void*, const char*) = nullptr;
+        Uint32 driver_wake = 0;
         Uint32 surface_wake = 0;
         Uint64 revision = 0;
         void (*workspace_close)(void*) = nullptr;
@@ -388,7 +449,7 @@ namespace goo_scene {
             return nullptr;
         }
 
-        bool open_source(const char* route = nullptr)
+        bool open_source(const char* route = nullptr, void* application = nullptr)
         {
             if (const char* path = getenv("GOO_WINDOW_DRIVER"))
             {
@@ -411,7 +472,14 @@ namespace goo_scene {
                     if (!surface_wake || !surface_take || !surface_finish) return false;
                 }
                 constexpr int version = NLOHMANN_JSON_VERSION_MAJOR * 10000 + NLOHMANN_JSON_VERSION_MINOR * 100 + NLOHMANN_JSON_VERSION_PATCH;
-                if (route)
+                if (application)
+                {
+                    using Attach = void* (*)(int, size_t, size_t, Uint32, const char*, void*);
+                    Attach attach = reinterpret_cast<Attach>(dlsym(workspace_module, "goo_window_attach"));
+                    if (!attach) return false;
+                    workspace = attach(version, sizeof(Json), sizeof(Item), surface_wake, route, application);
+                }
+                else if (route)
                 {
                     typedef void* (*OpenAt)(int, size_t, size_t, Uint32, const char*);
                     OpenAt open_at = reinterpret_cast<OpenAt>(dlsym(workspace_module, "goo_window_open_at"));
@@ -419,6 +487,10 @@ namespace goo_scene {
                     workspace = open_at(version, sizeof(Json), sizeof(Item), surface_wake, route);
                 }
                 else workspace = open_workspace(version, sizeof(Json), sizeof(Item), surface_wake);
+                mesh = reinterpret_cast<decltype(mesh)>(dlsym(workspace_module, "goo_window_mesh"));
+                typedef Uint32 (*Wake)(void*);
+                Wake wake = reinterpret_cast<Wake>(dlsym(workspace_module, "goo_window_wake"));
+                if (workspace && wake) driver_wake = wake(workspace);
                 return workspace != nullptr;
             }
             return false;
@@ -687,6 +759,7 @@ namespace goo_scene {
             background = next_background >= 0 ? next_background : 0xffffff;
             if (const auto* item = focused(); item && item->editable())
             {
+                if (item->read_only || inputs_locked) cancel_composition();
                 const bool segmented = foil_input::segmented(item->kind.c_str());
                 caret = size_t(foil_input::endpoint(caret, item->value.size(), segmented));
                 anchor = size_t(foil_input::endpoint(anchor, item->value.size(), segmented));
@@ -720,13 +793,18 @@ namespace goo_scene {
             return request({ { "type", "viewport" }, { "width", w }, { "height", h },
                              { "pixelDensity", density }, { "refreshHz", rate }, { "componentFontVersion", 1 } });
         }
+        void cancel_composition()
+        {
+            if (sdl_window && !preedit.empty()) SDL_ClearComposition(sdl_window);
+            preedit.clear();
+        }
         void clear_text_state()
         {
             caret = anchor = 0;
             caret_upstream = false;
             scroll_x = 0;
             caret_affinity.reset();
-            preedit.clear();
+            cancel_composition();
         }
         void focus_on(const Item* i)
         {
@@ -797,12 +875,15 @@ namespace goo_scene {
                 return true;
             i.value = std::move(value);
 #ifdef GOO_LIVE_ANNOUNCEMENTS
-            if (i.boolean_input() && batch_drafts && !i.live) sync_accessibility();
+            if (batch_drafts && !i.live) sync_accessibility();
 #endif
             return input_changed(i);
         }
 
         bool report_editor_selection() {
+#ifdef GOO_LIVE_ANNOUNCEMENTS
+            if (live_channel && !focus.empty()) sync_accessibility();
+#endif
             if (!observes_editor && reported_editor.empty()) return true;
             const Item* item=focused();
             if (!item || !item->editing_model) { reported_editor.clear(); return true; }
@@ -1008,6 +1089,7 @@ namespace goo_scene {
 
         void point_caret(const Item& i, float x, float y, bool extend)
         {
+            if (!preedit.empty()) return;
             caret_upstream = false;
             if (foil_input::segmented(i.kind.c_str())) {
                 caret = anchor = size_t(foil_input::endpoint(caret, i.value.size(), true));
@@ -1197,6 +1279,12 @@ namespace goo_scene {
 
         bool event(const SDL_Event& e, bool& redraw, bool batch_wheel = false)
         {
+            if (driver_wake && e.type == driver_wake)
+            {
+                ++revision;
+                redraw = true;
+                return prepare({{"type","ready"}});
+            }
             if (!surface_wake) return local_event(e,redraw,batch_wheel);
             if (e.type == surface_wake)
             {
@@ -1504,7 +1592,7 @@ namespace goo_scene {
             {
                 armed_space.clear();
                 pressed.clear();
-                preedit.clear();
+                cancel_composition();
                 redraw = true;
                 Item* active = focused();
                 const Item* last = dismissal();
@@ -1517,9 +1605,15 @@ namespace goo_scene {
             }
             else if (e.type == SDL_EVENT_TEXT_EDITING)
             {
-                if (const auto* i = focused(); i && i->editable() && !i->read_only)
+                if (const Item* i = focused(); i && i->editable() && !i->read_only && !inputs_locked)
                 {
                     preedit = e.edit.text ? e.edit.text : "";
+                    // SDL counts characters. Keep the IME's byte range separate from the committed replacement range.
+                    size_t pos = e.edit.start < 0 ? preedit.size() : 0;
+                    for (int j=0; j<e.edit.start && pos<preedit.size(); ++j) pos = next(preedit, pos);
+                    composition.caret = pos;
+                    for (int j=0; j<e.edit.length && pos<preedit.size(); ++j) pos = next(preedit, pos);
+                    composition.anchor = pos;
                     redraw = true;
                 }
             }
@@ -1528,6 +1622,7 @@ namespace goo_scene {
                 if (auto* i = focused(); i && i->editable() && e.text.text)
                 {
                     redraw = true;
+                    preedit.clear();
                     return replace_selection(*i, e.text.text);
                 }
             }

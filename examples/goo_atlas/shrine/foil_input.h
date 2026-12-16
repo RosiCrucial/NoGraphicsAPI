@@ -6,6 +6,7 @@ namespace foil_input {
     inline constexpr int primaryCount = 14;
     inline constexpr int faceCount = 20;
     inline constexpr int fallbackCount = 6;
+    inline constexpr int emojiFace = 5;
     inline constexpr const char* fallback[] = { "inter-fallback", "NotoSansHebrew", "NotoNaskhArabic", "NotoSansDevanagari", "NotoSansSymbols", "NotoEmoji" };
     enum Key
     {

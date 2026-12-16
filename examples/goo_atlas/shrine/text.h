@@ -11,6 +11,7 @@ struct Glyph {
     int page, x, y, w, h, left, top;
     float advance;
     bool ready;
+    unsigned outline = 0; // One-based FontPaths entry, zero for a bitmap.
 };
 
 // A run can keep pointers across subsequent misses. Only resetting the entire
