@@ -3642,7 +3642,7 @@ ByteSpan shader_code(Device* device, const ShaderStage& stage) noexcept
     const ByteSpan code = detail::shader_package_code(stage.code, !device->descriptor_heap);
     if (!code.size && error_callback)
         error_callback(magic == 0x07230203u
-            ? "This device requires a NoGraphicsAPI shader package. Build shaders with NoGraphicsAPI_compile_slang or tools/compile_shader.py."
+            ? "This device requires a NoGraphicsAPI shader package. Build shaders with NoGraphicsAPI_compile_slang or NoGraphicsAPI_shader_compiler."
             : "Invalid NoGraphicsAPI shader package. Rebuild the shader with the matching NoGraphicsAPI tools.", false);
     return code;
 }

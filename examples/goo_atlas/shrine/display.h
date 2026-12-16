@@ -43,6 +43,48 @@ namespace goo_display {
     };
     static_assert(sizeof(Tile) == 80);
 
+    // The three packed RGB words fit exactly in float32. Ink preserves the
+    // glyph UVs, band transform and page. All glyphs share one paint space.
+    struct Effect
+    {
+        float mode, stop, angle, period, width, opacity;
+        int from, via, to;
+        float program;
+
+        bool ink() const { return mode >= 6 && mode <= 8; }
+
+        void apply(Tile& t, Box b, double ms) const
+        {
+            if (mode == 4 || mode == 5)
+            {
+                t.fill = rgba(from, fminf(1, fmaxf(0, opacity * .001f)));
+                t.u0 = fminf(64, fmaxf(0, width));
+                t.kind = mode == 4 ? 18 : 19;
+                return;
+            }
+            if (mode < 1 || mode > 8 || (ink() && t.kind != 1 && t.kind != 11)) return;
+            const unsigned slot = program >= 1 && program <= 29 ? unsigned(program) + 2u : unsigned(mode) - (ink() ? 6u : 1u);
+            const double turn = angle / 360.0 + (period > 0 ? ms / period : 0);
+            const unsigned phase = unsigned((turn - floor(turn)) * 4096) & 4095;
+            const unsigned split = unsigned(fminf(1000, fmaxf(0, stop)));
+            // Low five bits select box / bitmap / path. Upper bits carry
+            // paint slot (5), phase (12) and stop position (10).
+            const unsigned code = (slot << 5) | (phase << 10) | (split << 22);
+            t.fill = {float(from), float(via), float(to), b.w};
+            if (ink())
+            {
+                t.kind = code | (t.kind == 1 ? 16u : 17u);
+                t.radius = b.x + b.w * .5f;
+                t.border = b.y + b.h * .5f;
+            }
+            else
+            {
+                t.kind = code | 15u;
+                t.border = width;
+            }
+        }
+    };
+
     struct Command
     {
         int source;

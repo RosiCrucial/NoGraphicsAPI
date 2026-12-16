@@ -27,6 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) && defined(PETAFAB_PREPARED_SCENE)
+#include <sys/inotify.h>
+#include <errno.h>
+#endif
 
 using namespace gpu;
 
@@ -263,7 +267,7 @@ namespace {
             textures = create_texture_heap(device, (scene ? 32 : 16) * 1024 * 1024);
             if (!textures.owner) return false;
             const int capacity = max_pages + (scene ? max_scene_images : 0);
-            descriptors = create_texture_descriptor_heap(device, capacity);
+            descriptors = create_texture_descriptor_heap(device, capacity + (scene ? scene_slots * 2 : 0));
             if (!descriptors) return false;
             timeline = create_timeline_semaphore(device);
             if (!timeline) return false;
@@ -302,6 +306,7 @@ namespace {
         }
     };
 #ifdef PETAFAB_PREPARED_SCENE
+    PSO* pipeline(Device* device, const char* fragment);
 #include "shrine/scene_paint.hpp"
 #endif
     struct PanelPaint
@@ -430,9 +435,9 @@ namespace {
         snprintf(caption, sizeof(caption), "1 DRAW    %u B THIS FRAME    %u B LAST EDIT    %d PAGES IN FLIGHT", bytes, a.edit_bytes, in_flight);
         label(list, a, caption, 38, 462, 1, cream);
     }
-    PSO* pipeline(Device* device)
+    PSO* pipeline(Device* device, const char* fragment)
     {
-        const Span<byte> vert = read_shader(ATLAS_VERTEX), frag = read_shader(ATLAS_FRAGMENT);
+        const Span<byte> vert = read_shader(ATLAS_VERTEX), frag = read_shader(fragment ? fragment : ATLAS_FRAGMENT);
         const BlendComponentState blend = { .source = BlendFactor::one, .destination = BlendFactor::one_minus_source_alpha };
         PSO* pso = vert.size && frag.size
                        ? create_graphics_pso(
@@ -891,7 +896,7 @@ namespace {
     bool demo(Device* device, SDL_Window*& window, LinuxWindow& native, FT_Face face, bool probe, bool replay_motion,
               bool gui_mode, bool test_gui, bool scene_mode, const char* second)
     {
-        PSO* pso = pipeline(device);
+        PSO* pso = pipeline(device, SDL_getenv("GOO_ATLAS_FRAGMENT"));
         if (!pso) return false;
         SamplerDescriptorHeap* samplers = create_sampler_descriptor_heap(device, scene_mode ? 2 : 1);
         bool ok = false;

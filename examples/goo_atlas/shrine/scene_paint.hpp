@@ -426,6 +426,7 @@ struct ScenePainter
         const goo_scene::Item* model = nullptr;
         const ModelGeometry* geometry = nullptr;
         float turns = 0;
+        bool snapshot = false;
     };
     std::vector<Run> runs;
     Uint64 sample_ns = SDL_GetTicksNS();
@@ -1005,8 +1006,11 @@ struct ScenePainter
             bool focus = !scene.focus.empty() && i.id == scene.focus;
             if (i.kind == "wrapping-fields" && !column.draw(i, window, fonts, atlas, frame, list)) return false;
             const bool paints_focus = i.focus_for.empty() ? focus : i.focus_for == scene.focus;
-            const goo_display::Tile tile = cmd.resolve(paints_focus && scene.keyboard_focus_ring, !scene.pressed.empty() && i.id == scene.pressed);
-            if (tile.fill.a || tile.stroke.a)
+            goo_display::Tile tile = cmd.resolve(paints_focus && scene.keyboard_focus_ring, !scene.pressed.empty() && i.id == scene.pressed);
+            const double elapsed = i.effect.period > 0 ? double(sample_ns - scene.motion_epoch_ns) / SDL_NS_PER_MS : 0;
+            if (i.effect.period > 0) local_animation = true;
+            if (i.effect.mode && !i.effect.ink()) i.effect.apply(tile, cmd.box, elapsed);
+            if (tile.fill.a || tile.stroke.a || tile.kind == atlasGlass)
                 list.add(shader_quad(tile));
             if (i.outline) {
                 SceneOutline& o = *i.outline;
@@ -1112,6 +1116,16 @@ struct ScenePainter
                 for (const auto& l : i.lines)
                     if (!prepared_line(i, l, selecting_text || i.outline))
                         return false;
+            if (i.effect.ink()) {
+                for (size_t j = first; j < list.items.size(); ++j) {
+                    Quad& q = list.items[j];
+                    if (q.textured != atlasGlyph && q.textured != atlasPath) continue;
+                    goo_display::Tile glyph;
+                    SDL_memcpy(&glyph, &q, sizeof(glyph));
+                    i.effect.apply(glyph, cmd.box, elapsed);
+                    q = shader_quad(glyph);
+                }
+            }
             if (!i.surface_map.empty()) {
                 const int page = i.surface_map == "prism" ? 0 : image_page(atlas, frame, i.surface_map, true);
                 if (page >= 0) {
@@ -1149,7 +1163,9 @@ struct ScenePainter
                 return false;
             const auto count = list.items.size() - first;
             if (!count) continue;
-            if (!runs.empty() && !runs.back().model && runs.back().clip.x == rect.x && runs.back().clip.y == rect.y &&
+            if (tile.kind == atlasGlass)
+                runs.push_back({.clip = rect, .first = first, .count = count, .snapshot = true});
+            else if (!runs.empty() && !runs.back().model && runs.back().clip.x == rect.x && runs.back().clip.y == rect.y &&
                 runs.back().clip.width == rect.width && runs.back().clip.height == rect.height)
                 runs.back().count += count;
             else
@@ -1286,6 +1302,42 @@ struct SelectionCadence
     }
 };
 
+// Each slot owns the texture(s) sampled by that submission. Reuse and
+// replacement occur only after the existing frame timeline wait.
+struct Backdrop
+{
+    TextureHeap heap{};
+    Texture* texture = nullptr;
+    RenderView* view = nullptr;
+    uint32x2 extent{};
+
+    void release()
+    {
+        if (view) destroy_render_view(view);
+        if (texture) destroy_texture(texture);
+        if (heap.owner) destroy_texture_heap(heap);
+        heap = {};
+        view = nullptr;
+        texture = nullptr;
+    }
+    ~Backdrop() { release(); }
+
+    bool prepare(Atlas& atlas, CommandBuffer* cmd, uint32x2 size, uint32 index)
+    {
+        if (view && size.x == extent.x && size.y == extent.y) return true;
+        release();
+        extent = size;
+        const TextureDesc desc{.extent = {size.x,size.y,1}, .format = canvas_format, .usage = TextureUsage::color_attachment | TextureUsage::sampled};
+        heap = create_texture_heap(atlas.device, get_texture_size_align(atlas.device, desc).size);
+        if (!heap.owner || !(texture = create_texture(atlas.device, desc, heap, 0))) return false;
+        initialize_texture(cmd, texture);
+        view = create_render_view(texture);
+        if (!view) return false;
+        write_texture_descriptor(atlas.descriptors, index, texture, TextureDescriptorType::sampled);
+        return true;
+    }
+};
+
 struct SceneWindow
 {
     Device* device;
@@ -1294,6 +1346,7 @@ struct SceneWindow
     Swapchain* chain;
     WindowFrames frames;
     SceneModels models;
+    Backdrop backdrops[scene_slots][2]{};
     goo_scene::View view;
     petafab_perf::Session profile;
     petafab_perf::Report* perf = nullptr;
@@ -1541,18 +1594,48 @@ struct SceneWindow
         cursor.paint(paint);
         if (recording.bytes)
             barrier(cmd, Stage::transfer, Access::transfer_write, Stage::fragment, Access::shader_read);
+        const uint32 slot = uint32(submitted % scene_slots);
+        const uint32 index = max_pages + max_scene_images + 2 * slot;
+        Backdrop* scratch = backdrops[slot];
+        uint32 count = 0;
+        for (const ScenePainter::Run& run : paint.runs)
+            if (run.snapshot) paint.list.items[run.first].page = index + (count++ & 1);
+        for (uint32 i = 0; i < 2; ++i)
+        {
+            if (i >= count) scratch[i].release();
+            else if (!scratch[i].prepare(atlas, cmd, target.extent, index+i)) return false;
+        }
         const auto& quads = paint.list.items;
-        auto instances = data.allocate<Quad>(std::max<size_t>(quads.size(), 1));
+        auto instances = data.allocate<Quad>(std::max<size_t>(quads.size() + (count > 1 ? 2 : count), 1));
         if (!instances.cpu) return false;
         if (!quads.empty())
             memcpy(instances.cpu, quads.data(), quads.size() * sizeof(Quad));
+        for (uint32 i = 0; i < count && i < 2; ++i)
+            instances.cpu[quads.size()+i] = {.bounds={0,0,float(view.width),float(view.height)}, .uv={0,0,1,1}, .page=index+i, .textured=atlasImage};
         set_texture_descriptor_heap(cmd, atlas.descriptors);
         set_sampler_descriptor_heap(cmd, samplers);
         const auto bg = color(uint32(view.background));
-        begin_render_pass(cmd, { .colors = { { .render_view = target.render_view, .load = LoadOp::clear, .clear = { bg.x, bg.y, bg.z, 1 } } } });
+        RenderView* output = count ? scratch[0].view : target.render_view;
+        uint32 source = 0;
+        begin_render_pass(cmd, { .colors = { { .render_view = output, .load = LoadOp::clear, .clear = { bg.x, bg.y, bg.z, 1 } } } });
         bind_pso(cmd, pso);
         for (const auto& run : paint.runs)
         {
+            if (run.snapshot)
+            {
+                end_render_pass(cmd);
+                barrier(cmd, Stage::color_output | Stage::fragment, Access::color_write | Access::shader_read,
+                        Stage::fragment | Stage::color_output, Access::shader_read | Access::color_write);
+                output = --count ? scratch[source ^ 1].view : target.render_view;
+                auto copy = data.allocate_root<AtlasRoot>();
+                if (!copy.cpu) return false;
+                *copy.cpu = {.quads=instances.gpu + quads.size()+source, .to_clip={2.f/view.width,2.f/view.height}, .first_sibling=0xffffffffu};
+                begin_render_pass(cmd, {.colors={{.render_view=output, .load=LoadOp::clear}}});
+                bind_pso(cmd, pso);
+                set_scissor(cmd, {.width=target.extent.x, .height=target.extent.y});
+                draw(cmd, copy.gpu, 6, 1);
+                source ^= 1;
+            }
             if (run.model)
             {
                 end_render_pass(cmd);
@@ -1560,8 +1643,8 @@ struct SceneWindow
                 const float sx = float(target.extent.x) / view.width, sy = float(target.extent.y) / view.height;
                 const Viewport viewport{item.x*sx, item.y*sy, item.w*sx, item.h*sy};
                 if (!models.prepare(device, cmd, target.extent, {frames.timeline, submitted}, *run.geometry) ||
-                    !models.draw_model(cmd, data, target.render_view, *run.geometry, item, viewport, run.clip, run.turns)) return false;
-                begin_render_pass(cmd, {.colors={{.render_view=target.render_view, .load=LoadOp::load}}});
+                    !models.draw_model(cmd, data, output, *run.geometry, item, viewport, run.clip, run.turns)) return false;
+                begin_render_pass(cmd, {.colors={{.render_view=output, .load=LoadOp::load}}});
                 bind_pso(cmd, pso);
                 continue;
             }
@@ -1750,9 +1833,94 @@ struct SceneApplication
     }
 };
 
-bool run_scenes(SceneWindow** windows, PSO* pso, SamplerDescriptorHeap* samplers, SceneApplication& application, FT_Face face, const char* second)
+#if defined(__linux__)
+// The developer launcher atomically publishes validated packages in a private
+// directory. Only the render thread sees an installed PSO. Unused candidates
+// have never entered a command buffer and can be destroyed immediately.
+struct PaintWatch
+{
+    Device* device;
+    Uint32 wake = 0;
+    SDL_Thread* worker = nullptr;
+    int fd = -1, watch = -1;
+    char file[4096]{};
+    void* pending = nullptr;
+
+    PSO* take() { return static_cast<PSO*>(SDL_SetAtomicPointer(&pending, nullptr)); }
+
+    static int SDLCALL run(void* data)
+    {
+        PaintWatch& self = *static_cast<PaintWatch*>(data);
+        for (;;)
+        {
+            alignas(inotify_event) char bytes[4096];
+            const ssize_t size = read(self.fd, bytes, sizeof(bytes));
+            if (size < 0 && errno == EINTR) continue;
+            if (size <= 0) return 0;
+            bool changed = false;
+            for (ssize_t offset = 0; offset < size;)
+            {
+                const inotify_event& event = *reinterpret_cast<const inotify_event*>(bytes + offset);
+                if (event.mask & IN_IGNORED) return 0;
+                if ((event.mask & IN_MOVED_TO) && !strcmp(event.name, "paints.frag")) changed = true;
+                offset += sizeof(event) + event.len;
+            }
+            if (!changed) continue;
+            PSO* next = pipeline(self.device, self.file);
+            if (!next)
+            {
+                fprintf(stderr, "Paint pipeline rejected. Keeping the previous paint.\n");
+                continue;
+            }
+            PSO* old = static_cast<PSO*>(SDL_SetAtomicPointer(&self.pending, next));
+            if (old) destroy_pso(old);
+            else
+            {
+                SDL_Event event{};
+                event.type = self.wake;
+                if (!SDL_PushEvent(&event))
+                {
+                    if (PSO* failed = self.take()) destroy_pso(failed);
+                    fprintf(stderr, "Paint wake failed: %s\n", SDL_GetError());
+                }
+            }
+        }
+    }
+
+    bool open(const char* directory)
+    {
+        const int size = snprintf(file, sizeof(file), "%s/paints.frag", directory);
+        if (size < 0 || size >= int(sizeof(file))) return false;
+        wake = SDL_RegisterEvents(1);
+        fd = inotify_init1(IN_CLOEXEC);
+        if (!wake || fd < 0) return false;
+        watch = inotify_add_watch(fd, directory, IN_MOVED_TO);
+        if (watch < 0) return false;
+        worker = SDL_CreateThread(run, "paint", this);
+        return worker != nullptr;
+    }
+
+    ~PaintWatch()
+    {
+        if (watch >= 0) inotify_rm_watch(fd, watch);
+        if (worker) SDL_WaitThread(worker, nullptr);
+        if (fd >= 0) close(fd);
+        if (PSO* unused = take()) destroy_pso(unused);
+    }
+};
+#endif
+
+bool run_scenes(SceneWindow** windows, PSO*& pso, SamplerDescriptorHeap* samplers, SceneApplication& application, FT_Face face, const char* second)
 {
     SceneBanks& banks = application.banks;
+#if defined(__linux__)
+    PaintWatch paints{windows[0]->device};
+    if (const char* directory = SDL_getenv("GOO_PAINT_WATCH"))
+    {
+        if (!paints.open(directory)) return false;
+        fprintf(stderr, "Paint watch ready.\n");
+    }
+#endif
     while (windows[0] || windows[1])
     {
         const Uint64 now = SDL_GetTicksNS();
@@ -1775,6 +1943,26 @@ bool run_scenes(SceneWindow** windows, PSO* pso, SamplerDescriptorHeap* samplers
         }
         if (received)
         {
+#if defined(__linux__)
+            if (paints.wake && event.type == paints.wake)
+            {
+                if (PSO* next = paints.take())
+                {
+                    // All encoders have returned. Each view has its own last-use value.
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        SceneWindow* w = windows[i];
+                        if (!w) continue;
+                        if (w->submitted) wait_timeline({w->frames.timeline, w->submitted});
+                        w->dirty = true;
+                    }
+                    destroy_pso(pso);
+                    pso = next;
+                    fprintf(stderr, "Paint installed.\n");
+                }
+                continue;
+            }
+#endif
             // A resource observation belongs to the device owner, never a window update.
             if (application.inspect_wake && event.type == application.inspect_wake)
             {
@@ -1831,7 +2019,7 @@ bool run_scenes(SceneWindow** windows, PSO* pso, SamplerDescriptorHeap* samplers
     return true;
 }
 
-bool scene_loop(Device* device, SDL_Window* win, LinuxWindow& native, FT_Face face, PSO* pso,
+bool scene_loop(Device* device, SDL_Window* win, LinuxWindow& native, FT_Face face, PSO*& pso,
                 SamplerDescriptorHeap* samplers, const char* second)
 {
     SceneWindow* windows[2]{new SceneWindow{device, win, native, get_swapchain(device), {device}}, nullptr};

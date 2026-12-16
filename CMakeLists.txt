@@ -137,7 +137,8 @@ install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/NoGraphicsAPIConfig.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/NoGraphicsAPIConfigVersion.cmake
         cmake/NoGraphicsAPIShaders.cmake
-        tools/compile_shader.py
+        tools/compile_shader.cpp
+        tools/shader_compiler.hpp
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/NoGraphicsAPI
 )
 install(FILES

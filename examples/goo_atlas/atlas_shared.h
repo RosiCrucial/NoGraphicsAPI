@@ -26,6 +26,13 @@ static const uint32 atlasSurfaceGlyph = 13;
 // Preserve path UV and band transform. Radius/border carry material dimensions.
 // Page holds 20 bits of band offset, 11 of texture index and the linear-output bit.
 static const uint32 atlasSurfacePath = 14;
+// Coverage tags occupy five bits. The remaining bits store a paint slot,
+// rotation and middle stop. fill.xyz stores three exact 24-bit colors.
+static const uint32 atlasGradient = 15;
+static const uint32 atlasGradientGlyph = 16;
+static const uint32 atlasGradientPath = 17;
+static const uint32 atlasInset = 18;
+static const uint32 atlasGlass = 19;
 
 struct Quad
 {

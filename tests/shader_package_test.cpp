@@ -1,15 +1,37 @@
 #include "../src/shader_package.hpp"
+#include "shader_code.h"
 #include <stdio.h>
 
 static uint32 failures = 0;
+static bool save(const char* path, gpu::ByteSpan code)
+{
+    FILE* file = fopen(path, "wb");
+    if (!file) return false;
+    bool ok = fwrite(code.data, code.size, 1, file) == 1;
+    return !fclose(file) && ok;
+}
+
+static bool unpack(const char* path)
+{
+    gpu::Span<byte> bytes = read_shader(path);
+    gpu::ByteSpan package{bytes.data, bytes.size};
+    gpu::ByteSpan native = gpu::detail::shader_package_code(package, false);
+    gpu::ByteSpan buffer = gpu::detail::shader_package_code(package, true);
+    bool ok = native.size && buffer.size && (native.size != buffer.size || memcmp(native.data, buffer.data, native.size)) &&
+        save("native.spv", native) && save("buffer.spv", buffer);
+    free(bytes.data);
+    return ok;
+}
+
 
 static void check(bool valid, const char* message)
 {
     if (!valid) { ++failures; printf("FAIL: %s\n", message); }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2) return unpack(argv[1]) ? 0 : 1;
     const uint32 original[]{0x5341474e, 1, 20, 24, 0x07230203, 0x00010500, 1, 2, 0, 0x07230203, 0x00010500, 3, 4, 0, 5};
     uint32 words[sizeof(original) / sizeof(uint32)];
     memcpy(words, original, sizeof(words));

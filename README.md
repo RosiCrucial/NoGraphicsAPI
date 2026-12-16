@@ -174,7 +174,7 @@ See [known driver issues](docs/known-driver-issues.md) for observed problems and
 
 Use GCC or Clang on x86-64, CMake 3.24+, the Vulkan loader and Vulkan headers 1.4.357+.
 For windowed examples install Xlib development files, or Wayland client development files, `wayland-scanner` and `wayland-protocols`.
-The example and test shaders need Python 3.9+, Slang 2026.14.1+ and SPIRV-Tools 2026.3+.
+The example and test shaders need the Slang SDK 2026.14.1+ and SPIRV-Tools 2026.3+ with development headers and libraries.
 
 ```sh
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DNOGRAPHICSAPI_BUILD_EXAMPLES=ON -DNOGRAPHICSAPI_BUILD_TESTS=ON
@@ -212,7 +212,7 @@ See [building and integration](docs/building.md) for iOS builds and
    SPIRV-Tools 2026.3+; make the SDK's `Bin` directory, containing `spirv-val.exe`, available on `PATH`.
 4. Use Slang 2026.14.1+ from the Vulkan SDK, or download a [standalone Windows x64 release](https://github.com/shader-slang/slang/releases),
    extract it, and add its `bin` directory to `PATH`.
-5. Install Python 3.9+ for the offline shader package builder and make it available on `PATH`.
+5. Include the Slang compiler import library and headers, and the SPIRV-Tools core and optimizer libraries.
 6. Install a GPU driver meeting the hardware requirements above. The Vulkan SDK does not replace
    the GPU driver.
 

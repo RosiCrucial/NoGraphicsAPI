@@ -22,6 +22,33 @@ function(NoGraphicsAPI_require_tool_version program argument name minimum patter
     set_property(GLOBAL PROPERTY "NoGraphicsAPI_shader_tool_${key}" TRUE)
 endfunction()
 
+# Build the host compiler only for consumers that compile Vulkan shaders.
+function(NoGraphicsAPI_shader_compiler compiler_dir)
+    if(TARGET NoGraphicsAPI_shader_compiler)
+        return()
+    endif()
+    get_filename_component(slang_bin "${NOGRAPHICSAPI_SLANGC}" DIRECTORY)
+    get_filename_component(sdk "${slang_bin}" DIRECTORY)
+    find_path(NOGRAPHICSAPI_SLANG_INCLUDE slang-com-ptr.h HINTS "${sdk}/include" "${sdk}/include/slang" REQUIRED)
+    find_library(NOGRAPHICSAPI_SLANG_LIBRARY NAMES slang-compiler slang HINTS "${sdk}/lib" REQUIRED)
+    find_path(NOGRAPHICSAPI_SPIRV_INCLUDE spirv-tools/libspirv.h HINTS "$ENV{VULKAN_SDK}/include" REQUIRED)
+    find_library(NOGRAPHICSAPI_SPIRV_LIBRARY NAMES SPIRV-Tools SPIRV-Tools-shared HINTS "$ENV{VULKAN_SDK}/lib" REQUIRED)
+    find_library(NOGRAPHICSAPI_SPIRV_OPT_LIBRARY NAMES SPIRV-Tools-opt HINTS "$ENV{VULKAN_SDK}/lib" REQUIRED)
+    add_executable(NoGraphicsAPI_shader_compiler EXCLUDE_FROM_ALL "${compiler_dir}/compile_shader.cpp")
+    target_compile_features(NoGraphicsAPI_shader_compiler PRIVATE cxx_std_20)
+    target_include_directories(NoGraphicsAPI_shader_compiler PRIVATE
+        "$<TARGET_PROPERTY:NoGraphicsAPI::NoGraphicsAPI,INTERFACE_INCLUDE_DIRECTORIES>"
+        "${NOGRAPHICSAPI_SLANG_INCLUDE}" "${NOGRAPHICSAPI_SPIRV_INCLUDE}")
+    target_link_libraries(NoGraphicsAPI_shader_compiler PRIVATE "${NOGRAPHICSAPI_SLANG_LIBRARY}"
+        "${NOGRAPHICSAPI_SPIRV_OPT_LIBRARY}" "${NOGRAPHICSAPI_SPIRV_LIBRARY}")
+    if(MSVC)
+        target_compile_options(NoGraphicsAPI_shader_compiler PRIVATE /EHs-c- /GR-)
+        target_compile_definitions(NoGraphicsAPI_shader_compiler PRIVATE _CRT_SECURE_NO_WARNINGS)
+    else()
+        target_compile_options(NoGraphicsAPI_shader_compiler PRIVATE -fno-exceptions -fno-rtti)
+    endif()
+endfunction()
+
 function(NoGraphicsAPI_compile_slang output source entry stage)
     cmake_parse_arguments(SLANG "" "" "DEPENDS;DEFINES;OPTIONS;INCLUDE_DIRECTORIES" ${ARGN})
     if(SLANG_UNPARSED_ARGUMENTS)
@@ -33,11 +60,11 @@ function(NoGraphicsAPI_compile_slang output source entry stage)
     find_program(NOGRAPHICSAPI_SLANGC NAMES slangc REQUIRED)
     set(options "-I${CMAKE_CURRENT_SOURCE_DIR}"
         "-I$<JOIN:$<TARGET_PROPERTY:NoGraphicsAPI::NoGraphicsAPI,INTERFACE_INCLUDE_DIRECTORIES>,;-I>")
-    if(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/compile_shader.py")
-        set(compiler "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/compile_shader.py")
+    if(EXISTS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/compile_shader.cpp")
+        set(compiler_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools")
         list(APPEND options "-I${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../utility/include")
     else()
-        set(compiler "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/compile_shader.py")
+        set(compiler_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
     endif()
     foreach(directory IN LISTS SLANG_INCLUDE_DIRECTORIES)
         cmake_path(ABSOLUTE_PATH directory BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
@@ -79,11 +106,12 @@ function(NoGraphicsAPI_compile_slang output source entry stage)
         NoGraphicsAPI_require_tool_version("${NOGRAPHICSAPI_SLANGC}" -version Slang 2026.14.1 "([0-9]+\\.[0-9]+(\\.[0-9]+)?)")
         find_program(NOGRAPHICSAPI_SPIRV_VAL NAMES spirv-val REQUIRED)
         NoGraphicsAPI_require_tool_version("${NOGRAPHICSAPI_SPIRV_VAL}" --version SPIRV-Tools 2026.3 "SPIRV-Tools v([0-9]+\\.[0-9]+)")
-        find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+        NoGraphicsAPI_shader_compiler("${compiler_dir}")
         add_custom_command(OUTPUT "${output}"
-            COMMAND "${Python3_EXECUTABLE}" "${compiler}" "${source}" -o "${output}" --entry "${entry}" --stage "${stage}"
-                --slang "${NOGRAPHICSAPI_SLANGC}" --spirv-val "${NOGRAPHICSAPI_SPIRV_VAL}" --depfile "${output}.d" -- "${options}"
-            DEPENDS "${source}" ${SLANG_DEPENDS} "${compiler}" "${CMAKE_CURRENT_FUNCTION_LIST_FILE}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${output_dir}"
+            COMMAND NoGraphicsAPI_shader_compiler "${source}" -o "${output}" --entry "${entry}" --stage "${stage}"
+                --depfile "${output}.d" -- "${options}"
+            DEPENDS "${source}" ${SLANG_DEPENDS} NoGraphicsAPI_shader_compiler "${CMAKE_CURRENT_FUNCTION_LIST_FILE}"
             DEPFILE "${output}.d"
             COMMAND_EXPAND_LISTS VERBATIM
             COMMENT "Compiling and validating NoGraphicsAPI shader ${entry}")

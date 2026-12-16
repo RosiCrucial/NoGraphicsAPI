@@ -79,6 +79,8 @@ Vertex vertexMain(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
 #endif
     float pad = (q.textured == atlasGlyph || q.textured == atlasShimmerGlyph || q.textured == atlasSurfaceGlyph || q.textured == atlasImage || q.textured == atlasSurfacePath || q.textured == atlasPath) ? 0.0 : 1.0;
     if (q.textured == atlasShadow) pad = 3.0 * q.uv.x + 1.0;
+    uint tag = q.textured & 31u;
+    if (tag == atlasGradientGlyph || tag == atlasGradientPath) pad = 0;
     Vertex o;
     o.pixel = lerp(q.bounds.xy-pad, q.bounds.zw+pad, corner);
     o.position = float4(o.pixel * root.to_clip - 1, 0, 1);
@@ -193,6 +195,57 @@ float glyphMask(uint page, float2 uv, bool filtered) {
 #endif
 }
 
+float3 unpackRGB(float word) {
+    uint c = uint(word);
+    return float3(c >> 16u, (c >> 8u) & 255u, c & 255u) / 255.0;
+}
+
+float3 rampColor(Quad q, float2 pixel, bool ink) {
+    uint slot = (q.textured >> 5u) & 31u;
+    float angle = float((q.textured >> 10u) & 4095u) * (6.28318530718 / 4096.0);
+    float stop = float(q.textured >> 22u) * .001;
+    float2 axis = float2(cos(angle), sin(angle));
+    float2 span = max(ink ? float2(q.fill.w, q.fill.w) : q.bounds.zw-q.bounds.xy, .001);
+    float2 center = ink ? float2(q.radius, q.border) : (q.bounds.zw + q.bounds.xy) * .5;
+    float2 p = pixel - center;
+    float3 a = unpackRGB(q.fill.x), b = unpackRGB(q.fill.y), c = unpackRGB(q.fill.z);
+#ifdef GOO_PUBLISHED_PAINT
+    if (slot >= 3u) return gooPaint(slot - 2u, p / span + .5, angle, stop, a, b, c);
+#endif
+    float t;
+    if (slot == 0u) t = saturate(.5 + dot(p,axis) / dot(span,abs(axis)));
+    else if (slot == 1u) t = saturate(length(p/span - .18*axis)*1.45);
+    else t = fract((atan2(p.y,p.x + 1e-6) - angle) / 6.28318530718);
+    return t < stop ? lerp(a,b,t/max(stop,.0001)) : lerp(b,c,(t-stop)/max(1-stop,.0001));
+}
+
+float3 backdrop(uint page, float2 pos) {
+    float2 uv = saturate(pos * root.to_clip * .5);
+#ifdef PETAFAB_WEBGL
+    uv.y = 1.0 - uv.y;
+#endif
+#if defined(PETAFAB_WEBGPU) || defined(PETAFAB_WEBGL)
+    return imagePage.SampleLevel(imageSampler,uv,0).rgb;
+#else
+    Texture2D<float4> tex = gpu_texture<Texture2D<float4>>(gpu_nonuniform_index(page));
+    return tex.SampleLevel(gpu_sampler(1),uv,0).rgb;
+#endif
+}
+
+// Equal mass samples of a Gaussian disk in logical pixels. Keep the
+// snapshot in screen space across nested clips and density changes.
+float3 frosted(Quad q, float2 p) {
+    if (q.uv.x <= 0) return backdrop(q.page,p);
+    float3 sum = 0;
+    float2 dir = float2(1,0);
+    for (int k=0; k<64; ++k) {
+        float radius = sqrt(-2.0*log(1.0-(float(k)+.5)/64.0));
+        sum += backdrop(q.page,p + dir*(radius*q.uv.x));
+        dir = -.737368879*dir + .675490294*float2(-dir.y,dir.x);
+    }
+    return sum / 64.0;
+}
+
 [shader("fragment")]
 float4 fragmentMain(Vertex i) : SV_Target0 {
     float2 pixelStep = fwidth(i.pixel);
@@ -201,6 +254,32 @@ float4 fragmentMain(Vertex i) : SV_Target0 {
 #else
     Quad q = displayedQuad(i.id);
 #endif
+    uint tag = q.textured & 31u;
+    if (tag == atlasGradientGlyph || tag == atlasGradientPath) {
+        float2 units = max(abs(q.uv.zw-q.uv.xy) * pixelStep / max(q.bounds.zw-q.bounds.xy,.0001), .000001);
+        float mask;
+        if (tag == atlasGradientPath) mask = slugCoverage(q.page,q.stroke,i.uv,1.0/units);
+        else mask = glyphMask(q.page,i.uv,false);
+        return float4(rampColor(q,i.pixel,true)*mask,mask);
+    }
+    if (tag == atlasGradient || tag == atlasInset || tag == atlasGlass) {
+        float d = roundedDistance(q,i.pixel);
+        float aa = max(EDGE_WIDTH(roundedDistance,d),.001);
+        float mask = saturate(.5-d/aa);
+        if (tag == atlasGradient) {
+            if (q.border > 0) mask -= saturate(.5-(d+q.border)/aa);
+            return float4(rampColor(q,i.pixel,false)*mask,mask);
+        }
+        if (tag == atlasInset) {
+            if (q.uv.x <= 0) return 0;
+            float2 halfSize = (q.bounds.zw-q.bounds.xy)*.5;
+            float core = roundedShadow(i.pixel-q.bounds.xy-halfSize,halfSize,q.radius,q.uv.x);
+            return q.fill * (mask*(1.0-core));
+        }
+        if (mask <= 0) return 0;
+        float3 col = q.fill.rgb + (1-q.fill.a)*frosted(q,i.pixel);
+        return float4(col*mask,mask);
+    }
     if (q.textured == atlasPath) return q.fill * slugCoverage(q.page, q.stroke, i.uv, float2(q.border > 0 ? q.border : q.radius, q.radius) / pixelStep);
     if (q.textured == atlasSurfacePath) {
         float2 units = max(abs(q.uv.zw-q.uv.xy) * pixelStep / max(q.bounds.zw-q.bounds.xy,.0001), .000001);

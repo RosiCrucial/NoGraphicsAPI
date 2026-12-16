@@ -72,6 +72,7 @@ namespace goo_scene {
         float x, y, w, h, size, radius, border, spacing;
         int fill, stroke, ink;
         int paint_op = -1, paint_brush = -1;
+        goo_display::Effect effect{};
         int focus_stroke = 0x638052;
         int pressed_fill = -1;
         int end_fill = -1;
@@ -239,6 +240,15 @@ namespace goo_scene {
             !number(obj, "fillOpacity", i.fill_opacity, 1) || i.fill_opacity < 0 || i.fill_opacity > 1 ||
             !color(obj, "fill", i.fill, -1) || !color(obj, "stroke", i.stroke, -1) || !color(obj, "ink", i.ink, 0x273128) || !color(obj, "focusStroke", i.focus_stroke, 0x638052))
             return false;
+        if (obj.contains("effectMode")) {
+            goo_display::Effect& e = i.effect;
+            if (!number(obj,"effectMode",e.mode,0) || e.mode < 1 || e.mode > 9 || floorf(e.mode) != e.mode ||
+                !number(obj,"effectProgram",e.program,0) || e.program < 0 || e.program > 29 || floorf(e.program) != e.program ||
+                !number(obj,"effectWidth",e.width,0) || !number(obj,"effectStop",e.stop,0) || !number(obj,"effectOpacity",e.opacity,0) ||
+                !number(obj,"effectAngle",e.angle,0) || !number(obj,"effectPeriod",e.period,0) ||
+                !color(obj,"effectFrom",e.from,0) || !color(obj,"effectVia",e.via,0) || !color(obj,"effectTo",e.to,0)) return false;
+            if (e.mode == 9) i.fill_opacity = fminf(1, fmaxf(0, e.opacity * .001f));
+        }
         if (obj.contains("surfaceMap")) {
             if (!string(obj,"surfaceMap",i.surface_map) || !number(obj,"surfaceScale",i.surface_scale,256) || i.surface_scale < 1 ||
                 !number(obj,"lightAngle",i.light_angle,0) || !number(obj,"lightPeriodMs",i.light_period_ms,0) || i.light_period_ms < 0 ||

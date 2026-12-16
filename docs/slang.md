@@ -135,19 +135,26 @@ Vulkan package storage must be four-byte aligned. Raw native-heap SPIR-V remains
 devices; use the package for portable deployment. No application descriptor-set or pipeline-layout declarations
 are needed. The descriptor-buffer backend uses private layouts without descriptor-set allocation, updates, or binds.
 
-For build systems other than CMake, the same compiler is available as a command or Python function:
+The native Vulkan build tool links libslang and SPIRV-Tools. Install Slang 2026.14.1+
+and SPIRV-Tools 2026.3+ with development headers, the core and optimizer libraries, `slangc`
+and `spirv-val`. The CMake helper creates `NoGraphicsAPI_shader_compiler` on the first
+shader rule. Installed packages ship the same compiler sources beside
+`NoGraphicsAPIConfig.cmake`. Applications loading precompiled shaders have no compiler
+dependency.
+
+Other build systems can invoke the resulting executable directly. Create the output directory first.
 
 ```sh
-python NoGraphicsAPI/tools/compile_shader.py shader.slang -o shader.comp.shader \
+NoGraphicsAPI_shader_compiler shader.slang -o shader.comp.shader \
   --entry computeMain --stage compute -- \
   -INoGraphicsAPI/include -INoGraphicsAPI/utility/include
 ```
 
-Use `--slang`, `--spirv-val`, `--debug-level`, and `--depfile` as needed. Optional `--opt-config` and
-`--spirv-opt` apply additional SPIRV-Tools passes to both variants. Failed compilation or validation preserves
-the previous package. The installed script is beside `NoGraphicsAPIConfig.cmake`; installed headers share one
-include directory. Vulkan requires Python 3.9+, Slang 2026.14.1+, and SPIRV-Tools 2026.3+ at shader build time.
-Linking the library or loading precompiled packages needs none of these compiler tools.
+Use `--depfile` to track includes from both variants. `--debug-level` takes 0, 1 or 2.
+`--opt-config` applies one SPIRV-Tools pass per line to each variant. Debug builds skip
+strip passes. Set tool locations at CMake configuration time. Failed compilation or
+validation preserves the previous package.
+
 
 On Apple platforms the CMake helper produces a `.metallib` using stock Slang 2026.18.2+ and Xcode 26+.
 Compile Metal 4.0 libraries for macOS or iOS 26+; each metallib is specific to its target platform.

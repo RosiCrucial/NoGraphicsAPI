@@ -491,21 +491,23 @@ if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
 endif()
 
 if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME test_metal_root_compiler COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/metal_root_test.py"
-        "${NOGRAPHICSAPI_SLANGC}" "${CMAKE_CURRENT_BINARY_DIR}/metal-root-test" "${NOGRAPHICSAPI_METAL_SDK}" "${NOGRAPHICSAPI_METAL_TARGET}")
+    add_test(NAME test_metal_root_compiler COMMAND "${CMAKE_COMMAND}"
+        "-Dslang=${NOGRAPHICSAPI_SLANGC}" "-Dxcrun=${NOGRAPHICSAPI_XCRUN}"
+        "-Dsdk=${NOGRAPHICSAPI_METAL_SDK}" "-Dtarget=${NOGRAPHICSAPI_METAL_TARGET}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/metal_root_test.cmake")
     set_tests_properties(test_metal_root_compiler PROPERTIES TIMEOUT 60)
 endif()
 
 if(NOT APPLE)
-    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME test_shader_compiler COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shader_compiler_test.py"
-        "${NOGRAPHICSAPI_SLANGC}" "${NOGRAPHICSAPI_SPIRV_VAL}" "${CMAKE_CURRENT_BINARY_DIR}/compiler-test")
+    add_test(NAME test_shader_compiler COMMAND "${CMAKE_COMMAND}"
+        "-Dcompiler=$<TARGET_FILE:NoGraphicsAPI_shader_compiler>" "-Dunpack=$<TARGET_FILE:test_shader_package>"
+        "-Dvalidator=${NOGRAPHICSAPI_SPIRV_VAL}" -P "${CMAKE_CURRENT_SOURCE_DIR}/shader_compiler_test.cmake")
     set_tests_properties(test_shader_compiler PROPERTIES TIMEOUT 60)
-    add_test(NAME test_shader_install COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shader_install_test.py"
-        "${CMAKE_COMMAND}" "${PROJECT_BINARY_DIR}" "$<CONFIG>" "${CMAKE_GENERATOR}" "${CMAKE_GENERATOR_PLATFORM}"
-        "${NOGRAPHICSAPI_SLANGC}" "${NOGRAPHICSAPI_SPIRV_VAL}")
-    set_tests_properties(test_shader_install PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_test(NAME test_shader_install COMMAND "${CMAKE_COMMAND}"
+        "-Dapi_build=${PROJECT_BINARY_DIR}" "-Dconfig=$<CONFIG>" "-Dgenerator=${CMAKE_GENERATOR}" "-Dplatform=${CMAKE_GENERATOR_PLATFORM}"
+        "-Dslang=${NOGRAPHICSAPI_SLANGC}" "-Dvalidator=${NOGRAPHICSAPI_SPIRV_VAL}" "-Dvulkan=${Vulkan_INCLUDE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/shader_install_test.cmake")
+    set_tests_properties(test_shader_install PROPERTIES SKIP_REGULAR_EXPRESSION "Unsupported GPU" TIMEOUT 120)
     add_executable(test_startup_failures startup_failures_test.cpp ${queue_family_spv} ${continuation_vertex_spv} ${continuation_fragment_spv})
     NoGraphicsAPI_disable_exceptions(test_startup_failures)
     target_compile_features(test_startup_failures PRIVATE cxx_std_20)
