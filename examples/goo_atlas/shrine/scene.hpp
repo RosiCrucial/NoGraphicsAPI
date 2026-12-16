@@ -99,11 +99,15 @@ namespace goo_scene {
             return SDL_PushEvent(&e);
         }
         static int accessible_role(const Item& i) {
-            if (i.kind=="button" && i.interaction!="drag" && i.interaction!="dismiss") return GOO_BUTTON;
-            if (i.kind=="checkbox") return GOO_CHECKBOX;
-            if (i.kind=="radio") return GOO_RADIO;
-            if (i.kind=="switch") return GOO_SWITCH;
-            return -1;
+            using Role = foil_input::Role;
+            const int kind = foil_input::roleIndex(i.kind.c_str());
+            switch (Role(int(foil_input::semantic(kind, kind, i.editable(), foil_input::silent(i.interaction.c_str()))))) {
+                case Role::role_button: return i.kind == "button" ? GOO_BUTTON : -1;
+                case Role::role_checkbox: return GOO_CHECKBOX;
+                case Role::role_radio: return GOO_RADIO;
+                case Role::role_switch: return GOO_SWITCH;
+                default: return -1;
+            }
         }
         static const std::string& accessible_label(const Item& i) {
             if (!i.accessible_name.empty()) return i.accessible_name;
@@ -478,6 +482,7 @@ namespace goo_scene {
             if ((msg["type"] == "scroll" || msg["type"] == "viewport") && !panes.empty())
                 if (const auto* active = focused(); active && active->editable() && !active->pane.empty())
                     msg["focus"] = active->id;
+            if (phase && !pressed.empty()) msg["captureFor"] = pressed;
             if (batch_drafts)
             {
                 for (const auto& [id, draft] : unmounted_drafts)
@@ -599,8 +604,9 @@ namespace goo_scene {
             bool captured = false;
             if (modal || was_modal || explicit_focus || phase) {
                 for (Item& item : items) {
-                    if (phase && item.id == pressed && item.enabled && item.kind == pressed_kind &&
-                        foil_input::scope(modal, item.modal, item.interaction == "dismiss")) captured = true;
+                    if (phase && item.id == pressed)
+                        captured = foil_input::survives(item.enabled, item.kind == pressed_kind, body.value("sameBinding", true),
+                                                       modal, item.modal, item.interaction == "dismiss");
                     if (!item.focusable() || !foil_input::scope(modal, item.modal, false)) continue;
                     if (!first && modal && candidate(item, nullptr)) first = &item;
                     if (explicit_focus && item.id == *explicit_focus) target = &item;
@@ -920,7 +926,7 @@ namespace goo_scene {
         // soon as the target reaches an edge: the next notch may belong to a parent.
         static double wheel_target(const SDL_MouseWheelEvent& first, double notches, double position, int limit, int step, bool batch)
         {
-            position = SDL_clamp(position + notches * step, 0.0, double(limit));
+            position = foil_input::travel(position, notches * step, limit, true, false, false);
             if (!batch || first.x != 0) return position;
             for (int n = 0; n < 255 && position > 0 && position < limit; ++n)
             {
@@ -932,14 +938,14 @@ namespace goo_scene {
                     (w.y > 0) != (first.y > 0)) break;
                 if (SDL_PeepEvents(&next, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) != 1) break;
                 const double delta = w.direction == SDL_MOUSEWHEEL_FLIPPED ? w.y : -w.y;
-                position = SDL_clamp(position + delta * step, 0.0, double(limit));
+                position = foil_input::travel(position, delta * step, limit, true, false, false);
             }
             return position;
         }
 
         bool scroll_to(ScrollPane& pane, double target, bool& redraw)
         {
-            const int offset = int(std::lround(target));
+            const int offset = int(foil_input::scroll(target, 0, pane.maximum));
             pane.remainder = target - offset;
             if (offset == pane.offset) return true;
             const uint64 start = perf ? SDL_GetTicksNS() : 0;
@@ -1256,8 +1262,14 @@ namespace goo_scene {
                     for (auto it = panes.rbegin(); it != panes.rend(); ++it) {
                         if (!it->horizontal || (modal && !it->modal) || !it->rect.contains(e.wheel.mouse_x, e.wheel.mouse_y)) continue;
                         const double dx = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.x : e.wheel.x;
-                        const double target = it->offset + it->remainder + dx * it->step;
-                        return scroll_to(*it, SDL_clamp(target, 0.0, double(it->maximum)), redraw);
+                        ScrollPane* pane = &*it;
+                        while (pane) {
+                            const double position = pane->offset + pane->remainder;
+                            const double target = foil_input::travel(position, dx * pane->step, pane->maximum, pane->horizontal, modal, pane->modal);
+                            if (target != position) return scroll_to(*pane, target, redraw);
+                            pane = pane->parent >= 0 ? &panes[pane->parent] : nullptr;
+                        }
+                        return true;
                     }
                 }
                 double notches = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? e.wheel.y : -e.wheel.y;
@@ -1295,7 +1307,7 @@ namespace goo_scene {
                     ScrollPane& pane = panes[index];
                     if (modal && !pane.modal) break;
                     double position = pane.offset + pane.remainder;
-                    if ((notches > 0 && position < pane.maximum) || (notches < 0 && position > 0)) {
+                    if (foil_input::travel(position, notches * pane.step, pane.maximum, !pane.horizontal, modal, pane.modal) != position) {
                         const bool batch = batch_wheel && pane.batch_wheel && index == hit_pane && !(item && item->multiline());
                         return scroll_to(pane, wheel_target(e.wheel, notches, position, pane.maximum, pane.step, batch), redraw);
                     }
@@ -1408,8 +1420,8 @@ namespace goo_scene {
                     ScrollPane* pane = find_pane(horizontal ? pan_x : pan_y);
                     while (pane && (!modal || pane->modal)) {
                         const double position = pane->offset + pane->remainder;
-                        const double target = SDL_clamp(position + delta, 0.0, double(pane->maximum));
-                        if (target != position && pane->horizontal == horizontal) return scroll_to(*pane, target, redraw);
+                        const double target = foil_input::travel(position, delta, pane->maximum, pane->horizontal == horizontal, modal, pane->modal);
+                        if (target != position) return scroll_to(*pane, target, redraw);
                         pane = pane->parent >= 0 ? &panes[pane->parent] : nullptr;
                     }
                     return true;
@@ -1668,8 +1680,8 @@ namespace goo_scene {
                 {
                     auto* pane = i ? find_pane(i->pane) : (panes.size() == 1 ? &panes.front() : nullptr);
                     if (pane)
-                        return scroll_to(*pane, SDL_clamp(pane->offset + pane->remainder + (command == Command::previous ? -pane->rect.h : pane->rect.h),
-                            0.0, double(pane->maximum)), redraw);
+                        return scroll_to(*pane, foil_input::travel(pane->offset + pane->remainder, command == Command::previous ? -pane->rect.h : pane->rect.h,
+                            pane->maximum, !pane->horizontal, modal, pane->modal), redraw);
                 }
                 // A textbox receives printable key-down before the committed text.
                 // Leave the frame available for the SDL_TEXT_INPUT that changes it.

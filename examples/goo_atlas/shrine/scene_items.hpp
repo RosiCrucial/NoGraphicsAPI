@@ -139,11 +139,11 @@ namespace goo_scene {
         bool multiline() const { return foil_input::document(kind.c_str()); }
         bool editable() const
         {
-            return foil_input::edit(kind.c_str()) || (foil_input::picker(kind.c_str()) && searchable && expanded);
+            return foil_input::editable(foil_input::edit(kind.c_str()), foil_input::picker(kind.c_str()), searchable, expanded);
         }
         bool focusable() const
         {
-            return enabled && (action || editable());
+            return foil_input::focusable(enabled, action, editable());
         }
     };
 

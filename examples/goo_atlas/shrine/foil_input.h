@@ -24,6 +24,21 @@ namespace foil_input {
         F10,
         Other
     };
+    enum class Role
+    {
+        none,
+        role_button,
+        role_checkbox,
+        role_radio,
+        role_switch,
+        role_tab,
+        role_treeitem,
+        role_option,
+        role_menuitem,
+        role_slider,
+        role_combobox,
+        role_textbox
+    };
     enum class Edit
     {
         device,
@@ -87,6 +102,18 @@ namespace foil_input {
         arm,
         members
     };
+    inline bool checked(const char* v)
+    {
+        return !strcmp(v, "checkbox") || !strcmp(v, "switch") || !strcmp(v, "radio");
+    }
+    inline bool roving(const char* v)
+    {
+        return !strcmp(v, "tab") || !strcmp(v, "treeitem");
+    }
+    inline bool silent(const char* v)
+    {
+        return !strcmp(v, "drag") || !strcmp(v, "dismiss");
+    }
     inline bool segmented(const char* v)
     {
         return !strcmp(v, "otp-input");
@@ -126,6 +153,32 @@ namespace foil_input {
     inline bool inset(const char* v)
     {
         return !strcmp(v, "base") || !strcmp(v, "component-slider");
+    }
+    inline int roleIndex(const char* v)
+    {
+        if (!strcmp(v, "button"))
+            return 0;
+        if (!strcmp(v, "checkbox"))
+            return 1;
+        if (!strcmp(v, "radio"))
+            return 2;
+        if (!strcmp(v, "switch"))
+            return 3;
+        if (!strcmp(v, "tab"))
+            return 4;
+        if (!strcmp(v, "treeitem"))
+            return 5;
+        if (!strcmp(v, "option"))
+            return 6;
+        if (!strcmp(v, "menuitem"))
+            return 7;
+        if (!strcmp(v, "slider"))
+            return 8;
+        if (!strcmp(v, "combobox"))
+            return 9;
+        if (!strcmp(v, "textbox"))
+            return 10;
+        return 11;
     }
     inline constexpr const char* actions[] = { "ignore", "open", "previous", "next", "confirm", "dismiss" };
     struct Shelf
@@ -554,6 +607,34 @@ namespace foil_input {
     inline double hover(double x0, double x1, double x2)
     {
         return ((x0 < 1.0) ? ((x2 < 1.0) ? x1 : 0.0) : 1.0);
+    }
+    inline double survives(double x0, double x1, double x2, double x3, double x4, double x5)
+    {
+        return ((x0 * x1) * (x2 * ((x3 < 1.0) ? 1.0 : fmax(x4, x5))));
+    }
+    inline double editable(double x0, double x1, double x2, double x3)
+    {
+        return fmax(x0, (x1 * (x2 * x3)));
+    }
+    inline double focusable(double x0, double x1, double x2)
+    {
+        return (x0 * fmax(x1, x2));
+    }
+    inline double binds(double x0, double x1, double x2, double x3, double x4, double x5, double x6)
+    {
+        return ((fmax(x3, fmax(x1, x2)) * x0) * ((x4 < 1.0) ? 1.0 : fmax(x5, x6)));
+    }
+    inline double travel(double x0, double x1, double x2, double x3, double x4, double x5)
+    {
+        return (((x3 * ((x4 < 1.0) ? 1.0 : fmax(x5, 0.0))) < 1.0) ? x0 : fmax(0.0, fmin((x0 + x1), x2)));
+    }
+    inline double semantic(double x0, double x1, double x2, double x3)
+    {
+        return ((x2 < 1.0) ? ((((x0 < 1.0) ? x3 : 0.0) < 1.0) ? (1.0 + ((x1 < 11.0) ? x1 : ((x0 < 11.0) ? x0 : 0.0))) : 0.0) : (1.0 + 10.0));
+    }
+    inline double expose(double x0, double x1, double x2, double x3, double x4, double x5)
+    {
+        return (fmax(x0, fmax(x1, x2)) * fmax(x5, fmax(x3, x4)));
     }
     inline double candidate(double x0, double x1, double x2, double x3, double x4, double x5, double x6, double x7, double x8, double x9, double x10)
     {
