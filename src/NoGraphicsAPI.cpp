@@ -1597,6 +1597,8 @@ struct Candidate
     bool storage_input_output16 = false;
     bool storage_push_constant16 = false;
     bool uniform_buffer16 = false;
+    bool shader_int64 = false;
+    bool shader_float64 = false;
     bool khr_swapchain_maintenance1 = false;
     bool incremental_present = false;
     bool swapchain_maintenance = false;
@@ -1752,6 +1754,8 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     result.address_commands = address_commands_extension && features.address_commands.deviceAddressCommands == VK_TRUE;
 #endif
     result.image_cube_array = features.core.features.imageCubeArray == VK_TRUE;
+    result.shader_int64 = features.core.features.shaderInt64 == VK_TRUE;
+    result.shader_float64 = features.core.features.shaderFloat64 == VK_TRUE;
     result.texture_compression_bc = features.core.features.textureCompressionBC == VK_TRUE;
     result.texture_compression_astc = features.core.features.textureCompressionASTC_LDR == VK_TRUE;
     result.texture_compression_etc2 = features.core.features.textureCompressionETC2 == VK_TRUE;
@@ -2194,6 +2198,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     enabled_features.core.features.imageCubeArray = selected.image_cube_array;
     enabled_features.core.features.samplerAnisotropy = VK_TRUE;
     enabled_features.core.features.shaderInt16 = VK_TRUE;
+    enabled_features.core.features.shaderInt64 = selected.shader_int64;
+    enabled_features.core.features.shaderFloat64 = selected.shader_float64;
     enabled_features.core.features.depthBiasClamp = VK_TRUE;
     enabled_features.core.features.independentBlend = VK_TRUE;
     enabled_features.core.features.textureCompressionBC = selected.texture_compression_bc;
@@ -2405,6 +2411,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         .indirect_mesh_draw = true,
         .storage_push_constant16 = selected.storage_push_constant16,
         .storage_root16 = !selected.descriptor_heap || selected.uniform_buffer16,
+        .shader_int64 = selected.shader_int64,
+        .shader_float64 = selected.shader_float64,
     };
     if (presentation)
     {
@@ -3638,12 +3646,27 @@ ByteSpan shader_code(Device* device, const ShaderStage& stage) noexcept
     if (!stage.code.size) return {};
     uint32 magic = 0;
     if (stage.code.data && stage.code.size >= sizeof(magic)) memcpy(&magic, stage.code.data, sizeof(magic));
-    if (magic == 0x07230203u && device->descriptor_heap) return stage.code;
-    const ByteSpan code = detail::shader_package_code(stage.code, !device->descriptor_heap);
+    const ByteSpan code = magic == 0x07230203u && device->descriptor_heap
+        ? stage.code : detail::shader_package_code(stage.code, !device->descriptor_heap);
     if (!code.size && error_callback)
         error_callback(magic == 0x07230203u
             ? "This device requires a NoGraphicsAPI shader package. Build shaders with NoGraphicsAPI_compile_slang or NoGraphicsAPI_shader_compiler."
             : "Invalid NoGraphicsAPI shader package. Rebuild the shader with the matching NoGraphicsAPI tools.", false);
+    if (code.size && (!device->caps.shader_int64 || !device->caps.shader_float64))
+    {
+        // SPIR-V puts all OpCapability declarations immediately after the header.
+        constexpr uint32 capability = (2u << 16) | 17u, float64_cap = 10, int64_cap = 11;
+        const uint32* words = reinterpret_cast<const uint32*>(code.data);
+        for (uint64 i = 5; i + 1 < code.size / sizeof(uint32) && words[i] == capability; i += 2)
+        {
+            if ((words[i + 1] == int64_cap && !device->caps.shader_int64) ||
+                (words[i + 1] == float64_cap && !device->caps.shader_float64))
+            {
+                if (error_callback) error_callback("Shader requires unsupported 64-bit arithmetic.", false);
+                return {};
+            }
+        }
+    }
     return code;
 }
 

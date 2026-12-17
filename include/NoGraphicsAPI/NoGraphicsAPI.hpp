@@ -485,6 +485,8 @@ struct DeviceCaps
     bool indirect_mesh_draw = false;
     bool storage_push_constant16 = false; // Vulkan-only capability; not needed for 16-bit members of GPU roots.
     bool storage_root16 = false; // GPU roots can contain 16-bit floating-point and integer members.
+    bool shader_int64 = false; // Vulkan arithmetic capabilities, independent of GPU addresses.
+    bool shader_float64 = false;
 };
 
 enum class ColorSpace : uint32 { srgb, extended_srgb_linear };

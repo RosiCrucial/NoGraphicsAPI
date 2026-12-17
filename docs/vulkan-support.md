@@ -33,6 +33,7 @@ conventional feature checked by device creation.
 | Core Vulkan dynamic state | Command-set viewport, scissor, and exposed depth/stencil state. |
 | Timeline semaphores | Application-visible completion points and cross-queue waits; private swapchain retirement. |
 | 64-bit timestamps (optional) | Supported queues capture GPU markers; `read_timestamps(pool)` retrieves them into CPU memory after submission completion. |
+| 64-bit arithmetic (optional) | Vulkan enables `shaderInt64` and `shaderFloat64` independently when advertised. Check `DeviceCaps::shader_int64` and `shader_float64`. PSO creation rejects SPIR-V requiring either missing capability. GPU addresses alone require neither. |
 | Shader and layout features | Scalar layout, float16, 16-bit storage access, draw parameters, and independent blending. |
 | Texture features | Compression is reported through `DeviceCaps`; exact format and usage support is queried with `supports_texture_format`. |
 | Presentation | `VK_KHR_surface`, `VK_KHR_get_surface_capabilities2`, `VK_KHR_swapchain` and the Win32, Wayland or Xlib surface extension. |

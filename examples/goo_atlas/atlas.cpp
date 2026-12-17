@@ -23,13 +23,13 @@
 #ifdef GOO_COMPONENT_FONTCONFIG
 #include <fontconfig/fontconfig.h>
 #endif
+#include "petafab/pipeline.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__linux__) && defined(PETAFAB_PREPARED_SCENE)
-#include <sys/inotify.h>
-#include <errno.h>
+#include "petafab/live.h"
 #endif
 
 using namespace gpu;
@@ -261,7 +261,8 @@ namespace {
         {
             const uint32 count = scene ? scene_slots : demo_slots;
             const char* renderer = SDL_getenv("PETAFAB_TEXT_RENDERER");
-            const bool outlines = scene && (!renderer || SDL_strcmp(renderer, "bitmap"));
+            const bool text_paths = !renderer || SDL_strcmp(renderer, "bitmap");
+            const bool outlines = scene && (text_paths || SDL_getenv("PETAFAB_GALLERY"));
             heap = create_gpu_heap(device, count * upload_bytes_per_slot + (outlines ? PathStore::storage : 0));
             if (!heap.owner) return false;
             textures = create_texture_heap(device, (scene ? 32 : 16) * 1024 * 1024);
@@ -281,7 +282,7 @@ namespace {
                 if (!pools[i]) return false;
                 slots[i] = memory.allocate(upload_bytes_per_slot);
             }
-            if (outlines) atlas->paths.init(memory);
+            if (outlines) atlas->paths.init(memory, text_paths);
             return true;
         }
 
@@ -437,18 +438,14 @@ namespace {
     }
     PSO* pipeline(Device* device, const char* fragment)
     {
-        const Span<byte> vert = read_shader(ATLAS_VERTEX), frag = read_shader(fragment ? fragment : ATLAS_FRAGMENT);
-        const BlendComponentState blend = { .source = BlendFactor::one, .destination = BlendFactor::one_minus_source_alpha };
-        PSO* pso = vert.size && frag.size
-                       ? create_graphics_pso(
-                             device,
-                             { .vertex = { .code = { vert.data, vert.size }, .entry_point = "vertexMain" },
-                               .fragment = { .code = { frag.data, frag.size }, .entry_point = "fragmentMain" },
-                               .color_targets = { { .format = canvas_format, .blend = { .enabled = true, .color = blend, .alpha = blend } } } }
-                         )
-                       : nullptr;
-        free(vert.data);
+        const Span<byte> frag = read_shader(fragment ? fragment : ATLAS_FRAGMENT);
+        if (!frag.size) return nullptr;
+        const Span<byte> vert = read_shader(ATLAS_VERTEX);
+        const petafab::Pipeline fixed = {petafab::Pipeline::vertex, 1, 0, 1, 1};
+        PSO* pso = vert.size ? fixed.create(device, {.code = {vert.data, vert.size}, .entry_point = "vertexMain"},
+            {.code = {frag.data, frag.size}, .entry_point = "fragmentMain"}, canvas_format) : nullptr;
         free(frag.data);
+        free(vert.data);
         return pso;
     }
     void handle_input(State& s, Atlas& a, SDL_Window* window, LinuxWindow& native, const SDL_Event& event)
@@ -896,8 +893,8 @@ namespace {
     bool demo(Device* device, SDL_Window*& window, LinuxWindow& native, FT_Face face, bool probe, bool replay_motion,
               bool gui_mode, bool test_gui, bool scene_mode, const char* second)
     {
-        PSO* pso = pipeline(device, SDL_getenv("GOO_ATLAS_FRAGMENT"));
-        if (!pso) return false;
+        PSO* pso = scene_mode ? nullptr : pipeline(device, SDL_getenv("GOO_ATLAS_FRAGMENT"));
+        if (!scene_mode && !pso) return false;
         SamplerDescriptorHeap* samplers = create_sampler_descriptor_heap(device, scene_mode ? 2 : 1);
         bool ok = false;
         if (samplers)
@@ -925,7 +922,7 @@ namespace {
             }
             destroy_sampler_descriptor_heap(samplers);
         }
-        destroy_pso(pso);
+        if (pso) destroy_pso(pso);
         return ok;
     }
 } // namespace

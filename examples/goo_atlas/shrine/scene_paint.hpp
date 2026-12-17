@@ -518,7 +518,7 @@ struct ScenePainter
             }
         }
         for (auto& pos:shaped.glyphs) {
-            if (atlas.paths.bands.cpu) {
+            if (atlas.paths.text) {
                 const OutlineGlyph* path = fonts.outlines.get(atlas.paths, pos.face, pos.id);
                 if (path) {
                     path_quad(path->first, path->bounds, x + pos.x * advance_scale, base + pos.y * scale,
@@ -568,7 +568,7 @@ struct ScenePainter
         {
             size_t end = goo_scene::next(text, at);
             const auto cp = item.masked && !plain ? 0x2022u : codepoint(text, at, end);
-            const Glyph* g = fonts.get(atlas, frame, face, pixels, cp, atlas.paths.bands.cpu && !item.shimmer_ms);
+            const Glyph* g = fonts.get(atlas, frame, face, pixels, cp, atlas.paths.text && !item.shimmer_ms);
             if (!g)
                 return false;
             glyphs.add(int(at), g, scale, end == text.size() ? 0 : item.spacing);
@@ -1016,7 +1016,7 @@ struct ScenePainter
                 SceneOutline& o = *i.outline;
                 const float4 unit = {0, 0, 1, 1};
                 if (o.first == ~0u) {
-                    if (!atlas.paths.bands.cpu || !atlas.paths.append(o.path, unit, o.first)) return false;
+                    if (!atlas.paths.bands.cpu || !atlas.paths.append(o.path, unit, o.first, true)) return false;
                     o.epoch_ns = sample_ns;
                 }
                 const float side = fminf(i.w, i.h);
@@ -1026,7 +1026,7 @@ struct ScenePainter
                     const Uint64 tick = (sample_ns - o.epoch_ns) * o.hz / SDL_NS_PER_SECOND;
                     em *= o.scales[tick % o.samples];
                 }
-                path_quad(o.first, unit, i.x + (side-em)*.5f, i.y + (i.h+em)*.5f, em, o.ink);
+                path_quad(o.first, unit, i.x + (side-em)*.5f, i.y + (i.h+em)*.5f, em, o.ink == ~0u ? uint32(i.ink) : o.ink);
             }
             if (cmd.op == Op::image)
             {
@@ -1833,94 +1833,26 @@ struct SceneApplication
     }
 };
 
-#if defined(__linux__)
-// The developer launcher atomically publishes validated packages in a private
-// directory. Only the render thread sees an installed PSO. Unused candidates
-// have never entered a command buffer and can be destroyed immediately.
-struct PaintWatch
-{
-    Device* device;
-    Uint32 wake = 0;
-    SDL_Thread* worker = nullptr;
-    int fd = -1, watch = -1;
-    char file[4096]{};
-    void* pending = nullptr;
-
-    PSO* take() { return static_cast<PSO*>(SDL_SetAtomicPointer(&pending, nullptr)); }
-
-    static int SDLCALL run(void* data)
-    {
-        PaintWatch& self = *static_cast<PaintWatch*>(data);
-        for (;;)
-        {
-            alignas(inotify_event) char bytes[4096];
-            const ssize_t size = read(self.fd, bytes, sizeof(bytes));
-            if (size < 0 && errno == EINTR) continue;
-            if (size <= 0) return 0;
-            bool changed = false;
-            for (ssize_t offset = 0; offset < size;)
-            {
-                const inotify_event& event = *reinterpret_cast<const inotify_event*>(bytes + offset);
-                if (event.mask & IN_IGNORED) return 0;
-                if ((event.mask & IN_MOVED_TO) && !strcmp(event.name, "paints.frag")) changed = true;
-                offset += sizeof(event) + event.len;
-            }
-            if (!changed) continue;
-            PSO* next = pipeline(self.device, self.file);
-            if (!next)
-            {
-                fprintf(stderr, "Paint pipeline rejected. Keeping the previous paint.\n");
-                continue;
-            }
-            PSO* old = static_cast<PSO*>(SDL_SetAtomicPointer(&self.pending, next));
-            if (old) destroy_pso(old);
-            else
-            {
-                SDL_Event event{};
-                event.type = self.wake;
-                if (!SDL_PushEvent(&event))
-                {
-                    if (PSO* failed = self.take()) destroy_pso(failed);
-                    fprintf(stderr, "Paint wake failed: %s\n", SDL_GetError());
-                }
-            }
-        }
-    }
-
-    bool open(const char* directory)
-    {
-        const int size = snprintf(file, sizeof(file), "%s/paints.frag", directory);
-        if (size < 0 || size >= int(sizeof(file))) return false;
-        wake = SDL_RegisterEvents(1);
-        fd = inotify_init1(IN_CLOEXEC);
-        if (!wake || fd < 0) return false;
-        watch = inotify_add_watch(fd, directory, IN_MOVED_TO);
-        if (watch < 0) return false;
-        worker = SDL_CreateThread(run, "paint", this);
-        return worker != nullptr;
-    }
-
-    ~PaintWatch()
-    {
-        if (watch >= 0) inotify_rm_watch(fd, watch);
-        if (worker) SDL_WaitThread(worker, nullptr);
-        if (fd >= 0) close(fd);
-        if (PSO* unused = take()) destroy_pso(unused);
-    }
-};
-#endif
 
 bool run_scenes(SceneWindow** windows, PSO*& pso, SamplerDescriptorHeap* samplers, SceneApplication& application, FT_Face face, const char* second)
 {
     SceneBanks& banks = application.banks;
 #if defined(__linux__)
-    PaintWatch paints{windows[0]->device};
-    if (const char* directory = SDL_getenv("GOO_PAINT_WATCH"))
+    petafab::LiveShader shader;
+    if (const char* library = SDL_getenv("GOO_SHADER_HOST"))
     {
-        if (!paints.open(directory)) return false;
-        fprintf(stderr, "Paint watch ready.\n");
+        using Runtime = void* (*)(void*);
+        Runtime runtime = application.module ? reinterpret_cast<Runtime>(dlsym(application.module, "goo_application_runtime")) : nullptr;
+        if (!runtime || !shader.open(library, windows[0]->device, runtime(application.shared), SDL_getenv("GOO_ATLAS_FRAGMENT"), canvas_format, ATLAS_VERTEX)) return false;
+        using Initial = PSO* (*)(void*);
+        Initial initial = reinterpret_cast<Initial>(SDL_LoadFunction(shader.library, "shrine_pipeline_initial"));
+        if (!initial) return false;
+        pso = initial(shader.host);
     }
+    else
 #endif
+        pso = pipeline(windows[0]->device, SDL_getenv("GOO_ATLAS_FRAGMENT"));
+    if (!pso) return false;
     while (windows[0] || windows[1])
     {
         const Uint64 now = SDL_GetTicksNS();
@@ -1934,7 +1866,21 @@ bool run_scenes(SceneWindow** windows, PSO*& pso, SamplerDescriptorHeap* sampler
             if (next < due) due = next;
         }
         SDL_Event event;
-        const Sint32 ms = due == ~Uint64{0} ? -1 : due <= now ? 0 : Sint32((due - now) / SDL_NS_PER_MS);
+        Sint32 ms = due == ~Uint64{0} ? -1 : due <= now ? 0 : Sint32((due - now) / SDL_NS_PER_MS);
+#if defined(__linux__)
+        if (shader.host)
+        {
+            TimelinePoint uses[2]{};
+            for (int i = 0; i < 2; ++i)
+                if (windows[i]) uses[i] = {windows[i]->frames.timeline, windows[i]->submitted};
+            if (shader.poll(pso, uses[0], uses[1]))
+            {
+                for (SceneWindow* w : {windows[0], windows[1]}) if (w) w->dirty = true;
+                continue;
+            }
+            if (shader.count && (ms < 0 || ms > 4)) ms = 4;
+        }
+#endif
         const bool received = ms ? SDL_WaitEventTimeout(&event, ms) : SDL_PollEvent(&event);
         if (!received && due != ~Uint64{0})
         {
@@ -1944,24 +1890,7 @@ bool run_scenes(SceneWindow** windows, PSO*& pso, SamplerDescriptorHeap* sampler
         if (received)
         {
 #if defined(__linux__)
-            if (paints.wake && event.type == paints.wake)
-            {
-                if (PSO* next = paints.take())
-                {
-                    // All encoders have returned. Each view has its own last-use value.
-                    for (int i = 0; i < 2; ++i)
-                    {
-                        SceneWindow* w = windows[i];
-                        if (!w) continue;
-                        if (w->submitted) wait_timeline({w->frames.timeline, w->submitted});
-                        w->dirty = true;
-                    }
-                    destroy_pso(pso);
-                    pso = next;
-                    fprintf(stderr, "Paint installed.\n");
-                }
-                continue;
-            }
+            if (shader.host && event.type == shader.event) continue;
 #endif
             // A resource observation belongs to the device owner, never a window update.
             if (application.inspect_wake && event.type == application.inspect_wake)
@@ -2006,6 +1935,9 @@ bool run_scenes(SceneWindow** windows, PSO*& pso, SamplerDescriptorHeap* sampler
             if (!w) continue;
             if (w->closed)
             {
+#if defined(__linux__)
+                shader.drain();
+#endif
                 banks.detach(w->frames.timeline);
                 close_scene(windows[i]);
             }
