@@ -80,7 +80,8 @@ struct ModelGeometry
                     indices = bank.allocate<uint32>(raw[2]);
                     memcpy(vertices.cpu, raw + 3, vertices.size);
                     memcpy(indices.cpu, faces, indices.size);
-                    if (SDL_getenv("PETAFAB_PATH_TRACE")) SDL_Log("Mesh %s uploaded: %u vertices, %u indices", name, raw[1], raw[2]);
+                    if (SDL_getenv("PETAFAB_PATH_TRACE") || SDL_getenv("PETAFAB_MESH_TRACE"))
+                        SDL_Log("Mesh %s uploaded: %u vertices, %u indices", name, raw[1], raw[2]);
                 }
             }
         }
@@ -226,7 +227,7 @@ struct SceneModels
     }
 
     bool draw_model(CommandBuffer* cmd, BumpAllocator& data, RenderView* target, const ModelGeometry& geometry,
-                    const goo_scene::Item& item, const Viewport& viewport, Scissor clip, float turns)
+                    const goo_scene::Item& item, const Viewport& viewport, Scissor clip, float turns, bool isolated = false)
     {
         const goo_scene::MeshView* source = geometry.source;
         GpuCpuRange<byte> root = data.allocate_root(source ? source->root_bytes : sizeof(ModelRoot));
@@ -248,7 +249,7 @@ struct SceneModels
         barrier(cmd, Stage::color_output | Stage::depth_stencil_tests, Access::color_write | Access::depth_stencil_write,
                 Stage::color_output | Stage::depth_stencil_tests,
                 Access::color_read | Access::color_write | Access::depth_stencil_read | Access::depth_stencil_write);
-        begin_render_pass(cmd, {.colors={{.render_view=target,.load=LoadOp::load}},
+        begin_render_pass(cmd, {.colors={{.render_view=target,.load=isolated ? LoadOp::clear : LoadOp::load,.clear={0,0,0,0}}},
                                 .depth={.render_view=depth_view,.load=LoadOp::clear,.store=StoreOp::discard}, .render_area=&clip});
         bind_pso(cmd, source ? live : pipeline);
         set_depth_stencil(cmd, {.depth_test=true, .depth_write=true});

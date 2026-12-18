@@ -427,10 +427,19 @@ struct ScenePainter
         const ModelGeometry* geometry = nullptr;
         float turns = 0;
         bool snapshot = false;
+        bool moving = false;
+        float2 shift{};
     };
     std::vector<Run> runs;
     Uint64 sample_ns = SDL_GetTicksNS();
     bool local_animation = false;
+    // Static mesh data, variable camera. Once rasterized it is an ordinary
+    // image in the same clipped primitive stream as the surrounding text.
+    static constexpr uint32 model_page = max_pages + max_scene_images + 2 * scene_slots;
+    Run viewport{};
+    size_t drawn = 0;
+    uint32 transforms = 0, rasterized = 0;
+    bool replay = false;
 
     float image_rotation(const goo_scene::Item& i) {
         using Spin = goo_scene::Item::Spin;
@@ -937,7 +946,7 @@ struct ScenePainter
         }
         const auto start = list.items.size();
         if (!line(item, l.text, l.x, l.baseline, l.width, false)) return false;
-        if (retain && list.items.size() <= 8192)
+        if (retain && list.items.size() <= ResidentQuads::limit)
         {
             auto result = std::make_shared<goo_scene::LinePaint>();
             result->density = density;
@@ -958,6 +967,7 @@ struct ScenePainter
 
     bool paint()
     {
+        viewport = {};
         scene.input_stops.clear();
         scene.selection_fits = false;
         scene.stable_selection_left = 1;
@@ -989,12 +999,19 @@ struct ScenePainter
             const goo_display::Box& visible = cmd.visible;
             const auto rect = scissor(i.kind == "wrapping-fields" || i.multiline() ? visible : clip);
             if (!rect.width || !rect.height) continue;
+            const bool moving = scene.in_drawing(i);
+            bool sampled = false;
             if (cmd.op == Op::image && i.style == "model")
             {
                 const goo_scene::MeshView* source = scene.mesh ? scene.mesh(scene.workspace, i.id.c_str()) : nullptr;
                 const ModelGeometry* mesh = banks.resolve(atlas.device, i.value.c_str(), next_use, source);
                 if (source && !mesh) return false;
-                if (mesh)
+                if (mesh && moving && !source && !viewport.model)
+                {
+                    viewport = {rect, 0, 0, &i, mesh, image_rotation(i)};
+                    sampled = true;
+                }
+                else if (mesh)
                 {
                     const Scissor bounds = scissor(visible);
                     if (bounds.width && bounds.height)
@@ -1030,7 +1047,7 @@ struct ScenePainter
             }
             if (cmd.op == Op::image)
             {
-                const int page = image_page(atlas, frame, i.value);
+                const int page = sampled ? int(model_page) : image_page(atlas, frame, i.value);
                 if (page >= 0)
                 {
                     float4 rotation{};
@@ -1159,17 +1176,18 @@ struct ScenePainter
                     }
                 }
             }
-            if (list.items.size() > 8192)
+            if (list.items.size() > ResidentQuads::limit)
                 return false;
             const auto count = list.items.size() - first;
             if (!count) continue;
             if (tile.kind == atlasGlass)
                 runs.push_back({.clip = rect, .first = first, .count = count, .snapshot = true});
-            else if (!runs.empty() && !runs.back().model && runs.back().clip.x == rect.x && runs.back().clip.y == rect.y &&
+            else if (!runs.empty() && !runs.back().model && runs.back().moving == moving &&
+                runs.back().clip.x == rect.x && runs.back().clip.y == rect.y &&
                 runs.back().clip.width == rect.width && runs.back().clip.height == rect.height)
                 runs.back().count += count;
             else
-                runs.push_back({rect, first, count});
+                runs.push_back({.clip=rect, .first=first, .count=count, .moving=moving});
         }
         scene.documents.sweep();
         return true;
@@ -1347,6 +1365,38 @@ struct SceneWindow
     WindowFrames frames;
     SceneModels models;
     Backdrop backdrops[scene_slots][2]{};
+    Backdrop surface;
+    struct Projection
+    {
+        char asset[65]{};
+        float turns, pitch, scale, film;
+        int ink;
+    } projection{};
+    // A replay only borrows a display. Advance the placement ring and
+    // shape retirement clock together on a new recording. Four successors
+    // require at least four submissions after the last replay.
+    uint64 recordings = 0;
+    struct Drawing
+    {
+        Span<ScenePainter::Run> runs;
+        size_t capacity;
+        uint64 epoch, generation, revision;
+        size_t quads;
+        uint32x2 extent;
+        int origin;
+        ~Drawing() { free(runs.data); }
+        void capture(Span<const ScenePainter::Run> source)
+        {
+            if (source.size > capacity)
+            {
+                capacity = source.size;
+                free(runs.data);
+                runs.data = static_cast<ScenePainter::Run*>(malloc(capacity * sizeof(ScenePainter::Run)));
+            }
+            runs.size = source.size;
+            memcpy(runs.data, source.data, runs.size * sizeof(ScenePainter::Run));
+        }
+    } drawing{};
     goo_scene::View view;
     petafab_perf::Session profile;
     petafab_perf::Report* perf = nullptr;
@@ -1359,6 +1409,8 @@ struct SceneWindow
     TracePresent trace_present = nullptr;
     const bool trace_all_frames = getenv("PETAFAB_PRESENT_ALL") != nullptr;
     const bool trace_paths = getenv("PETAFAB_PATH_TRACE") != nullptr;
+    const bool trace_geometry = getenv("PETAFAB_GEOMETRY_TRACE") != nullptr;
+    const char* trace_pane = getenv("PETAFAB_TRACE_PANE");
     petafab_perf::PageTrace sample{};
     uint64 page_sequence = 0, submitted = 0;
     SceneFonts fonts;
@@ -1575,12 +1627,44 @@ struct SceneWindow
         return true;
     }
 
+    bool rasterize(CommandBuffer* cmd, BumpAllocator& data, ScenePainter& paint)
+    {
+        const ScenePainter::Run& layer = paint.viewport;
+        const goo_scene::Item& i = *layer.model;
+        const uint32x2 size{uint32(ceilf(i.w * paint.pixel_width / view.width)),
+                            uint32(ceilf(i.h * paint.pixel_height / view.height))};
+        const bool resize = size.x != surface.extent.x || size.y != surface.extent.y;
+        if (!resize && surface.view && !strcmp(projection.asset, layer.geometry->key) &&
+            projection.turns == layer.turns && projection.pitch == i.model_pitch &&
+            projection.scale == i.model_scale && projection.film == i.model_film && projection.ink == i.ink)
+            return true;
+        // The queue orders writes after every earlier sample. Replacing the
+        // allocation or its descriptor additionally requires CPU retirement.
+        if (resize && surface.view && submitted) wait_timeline({frames.timeline, submitted});
+        if (!surface.prepare(paint.atlas, cmd, size, ScenePainter::model_page) ||
+            !models.prepare(device, cmd, size, {frames.timeline, submitted}, *layer.geometry)) return false;
+        barrier(cmd, Stage::fragment, Access::shader_read, Stage::color_output, Access::color_write);
+        if (!models.draw_model(cmd, data, surface.view, *layer.geometry, i, {0,0,float(size.x),float(size.y)},
+                               {0,0,size.x,size.y}, layer.turns, true)) return false;
+        barrier(cmd, Stage::color_output, Access::color_write, Stage::fragment, Access::shader_read);
+        projection = {{}, layer.turns, i.model_pitch, i.model_scale, i.model_film, i.ink};
+        SDL_strlcpy(projection.asset, layer.geometry->key, sizeof(projection.asset));
+        ++paint.rasterized;
+        return true;
+    }
+
     bool encode(CommandBuffer* cmd, BumpAllocator& data, const SwapchainFrame& target, ScenePainter& paint,
                 PSO* pso, SamplerDescriptorHeap* samplers)
     {
         Atlas& atlas = *frames.atlas;
         Recording& recording = paint.frame;
-        if (!paint.paint())
+        const goo_scene::ScrollPane* pane = view.drawing < 0 ? nullptr : &view.panes[view.drawing];
+        const bool reusable = pane && !cursor.active && !view.preview && view.pressed.empty() && !view.caret_wake_ms &&
+                              !view.keyboard_focus_ring && !view.phase;
+        paint.replay = reusable && drawing.runs.size && drawing.epoch == view.drawing_epoch &&
+            drawing.revision != view.revision && drawing.generation == fonts.atlas_generation &&
+            drawing.extent.x == target.extent.x && drawing.extent.y == target.extent.y;
+        if (!paint.replay && !paint.paint())
         {
             if (!fonts.full) return false;
             // A long session at one scale can accumulate an entire alphabet.
@@ -1591,7 +1675,14 @@ struct SceneWindow
             paint.runs.clear();
             if (!paint.paint()) return false;
         }
-        cursor.paint(paint);
+        if (!paint.replay)
+        {
+            ++recordings;
+            drawing.runs.size = 0;
+            cursor.paint(paint);
+            if (paint.viewport.model && !rasterize(cmd, data, paint)) return false;
+        }
+        paint.drawn = paint.replay ? drawing.quads : paint.list.items.size();
         if (recording.bytes)
             barrier(cmd, Stage::transfer, Access::transfer_write, Stage::fragment, Access::shader_read);
         const uint32 slot = uint32(submitted % scene_slots);
@@ -1606,12 +1697,14 @@ struct SceneWindow
             else if (!scratch[i].prepare(atlas, cmd, target.extent, index+i)) return false;
         }
         const auto& quads = paint.list.items;
-        auto instances = data.allocate<Quad>(std::max<size_t>(quads.size() + (count > 1 ? 2 : count), 1));
-        if (!instances.cpu) return false;
-        if (!quads.empty())
-            memcpy(instances.cpu, quads.data(), quads.size() * sizeof(Quad));
+        ResidentQuads& resident = frames.resident;
+        resident.written = 0;
+        if (quads.size() > ResidentQuads::limit) return false;
+        resident.moved = 0;
+        GpuCpuRange<Quad> copies{};
+        if (count) copies = data.allocate<Quad>(count > 1 ? 2 : 1);
         for (uint32 i = 0; i < count && i < 2; ++i)
-            instances.cpu[quads.size()+i] = {.bounds={0,0,float(view.width),float(view.height)}, .uv={0,0,1,1}, .page=index+i, .textured=atlasImage};
+            copies.cpu[i] = {.bounds={0,0,float(view.width),float(view.height)}, .uv={0,0,1,1}, .page=index+i, .textured=atlasImage};
         set_texture_descriptor_heap(cmd, atlas.descriptors);
         set_sampler_descriptor_heap(cmd, samplers);
         const auto bg = color(uint32(view.background));
@@ -1619,8 +1712,11 @@ struct SceneWindow
         uint32 source = 0;
         begin_render_pass(cmd, { .colors = { { .render_view = output, .load = LoadOp::clear, .clear = { bg.x, bg.y, bg.z, 1 } } } });
         bind_pso(cmd, pso);
-        for (const auto& run : paint.runs)
+        Span<ScenePainter::Run> commands = paint.replay ? drawing.runs : Span<ScenePainter::Run>(paint.runs);
+        bool retain = reusable && !paint.local_animation && !column.visible && !count && !view.caret_wake_ms;
+        for (size_t j = 0; j < commands.size; ++j)
         {
+            ScenePainter::Run& run = commands.data[j];
             if (run.snapshot)
             {
                 end_render_pass(cmd);
@@ -1629,7 +1725,7 @@ struct SceneWindow
                 output = --count ? scratch[source ^ 1].view : target.render_view;
                 auto copy = data.allocate_root<AtlasRoot>();
                 if (!copy.cpu) return false;
-                *copy.cpu = {.quads=instances.gpu + quads.size()+source, .to_clip={2.f/view.width,2.f/view.height}, .first_sibling=0xffffffffu};
+                *copy.cpu = {.quads=copies.gpu + source, .to_clip={2.f/view.width,2.f/view.height}, .first_sibling=0xffffffffu};
                 begin_render_pass(cmd, {.colors={{.render_view=output, .load=LoadOp::clear}}});
                 bind_pso(cmd, pso);
                 set_scissor(cmd, {.width=target.extent.x, .height=target.extent.y});
@@ -1638,6 +1734,7 @@ struct SceneWindow
             }
             if (run.model)
             {
+                retain = false;
                 end_render_pass(cmd);
                 const goo_scene::Item& item = *run.model;
                 const float sx = float(target.extent.x) / view.width, sy = float(target.extent.y) / view.height;
@@ -1648,13 +1745,33 @@ struct SceneWindow
                 bind_pso(cmd, pso);
                 continue;
             }
+            const uint32 offset = uint32((recordings - 1) % scene_slots) * ResidentQuads::limit + uint32(run.first);
+            if (!paint.replay)
+                run.shift = resident.group(offset, quads.data() + run.first, uint32(run.count), recordings);
+            float2 shift = run.shift;
+            if (run.moving)
+            {
+                ++paint.transforms;
+                if (paint.replay) shift.y += float(drawing.origin - pane->offset);
+            }
             auto root = data.allocate_root<AtlasRoot>();
             if (!root.cpu) { end_render_pass(cmd); return false; }
-            *root.cpu = { .quads = instances.gpu + run.first, .to_clip = { 2.f / view.width, 2.f / view.height }, .first_sibling = 0xffffffffu, .paths = atlas.paths.bands.gpu };
+            *root.cpu = { .quads = resident.shapes.gpu, .to_clip = { 2.f / view.width, 2.f / view.height }, .first_sibling = 0xffffffffu,
+                          .paths = atlas.paths.bands.gpu, .placements = resident.placements.gpu + offset, .translation = shift };
             set_scissor(cmd, run.clip);
             draw(cmd, root.gpu, 6, uint32(run.count));
         }
         end_render_pass(cmd);
+        if (!paint.replay && retain && paint.transforms)
+        {
+            drawing.capture(commands);
+            drawing.epoch = view.drawing_epoch;
+            drawing.generation = fonts.atlas_generation;
+            drawing.extent = target.extent;
+            drawing.origin = pane->offset;
+            drawing.quads = paint.drawn;
+        }
+        drawing.revision = view.revision;
         return true;
     }
 
@@ -1728,6 +1845,7 @@ struct SceneWindow
         ++banks.frame;
         ScenePainter paint{ banks, {.semaphore=timeline,.value=submitted+1}, view, fonts, shaped_lines, column, atlas, recording, win, {}, density,
                             target.extent.x, target.extent.y, {} };
+        const uint32 paths_before = atlas.paths.paths, curves_before = atlas.paths.used;
         const bool ok = encode(cmd, data, target, paint, pso, samplers);
         if (!ok) fprintf(stderr, "Window %u paint failed: %d/%d pages, %zu glyphs, %zu quads, %u upload bytes.\n",
                          SDL_GetWindowID(win), atlas.count, max_pages, fonts.cached.size(), paint.list.items.size(), recording.bytes);
@@ -1747,7 +1865,8 @@ struct SceneWindow
         if (!ok) return false;
         if (trace_paths) {
             fprintf(stderr, "paths frame=%llu draws=%zu instances=%zu published=%u curves=%u transfers=%u",
-                    (unsigned long long)submitted, paint.runs.size(), paint.list.items.size(), atlas.paths.paths, atlas.paths.used, recording.bytes);
+                    (unsigned long long)submitted, paint.replay ? drawing.runs.size : paint.runs.size(), paint.drawn,
+                    atlas.paths.paths, atlas.paths.used, recording.bytes);
             for (const Quad& q : paint.list.items)
                 if (q.textured == atlasPath) fprintf(stderr, " %u@%.5f", q.page, q.radius);
             fprintf(stderr, " window=%u glyphs=%zu pages=%d generation=%llu density=%.5g\n",
@@ -1758,7 +1877,15 @@ struct SceneWindow
             sample.write(page_output, petafab_perf::monotonic_ns());
             view.page_trace = nullptr;
         }
-        if (perf) perf->submitted(SDL_GetTicksNS(), paint.list.items.size(), recording.bytes);
+        if (trace_geometry)
+        {
+            const goo_scene::ScrollPane* pane = trace_pane ? view.find_pane(trace_pane) : nullptr;
+            fprintf(stderr, "geometry frame=%llu quads=%zu writes=%u bytes=%zu placements=%zu atlas=%u paths=%u curves=%u offset=%d submit=%llu transforms=%u replay=%d raster=%u\n",
+                    (unsigned long long)submitted, paint.drawn, frames.resident.written, frames.resident.written * sizeof(Quad),
+                    frames.resident.moved * sizeof(QuadPlacement), recording.bytes, atlas.paths.paths - paths_before, atlas.paths.used - curves_before,
+                    pane ? pane->offset : -1, (unsigned long long)petafab_perf::monotonic_ns(), paint.transforms, paint.replay, paint.rasterized);
+        }
+        if (perf) perf->submitted(SDL_GetTicksNS(), paint.drawn, recording.bytes);
         if (paint.local_animation) {
             const Uint64 period = Uint64(1e9 / (view.refresh_hz > 0 ? view.refresh_hz : 60.f));
             if (!next_motion_ns) next_motion_ns = paint.sample_ns;

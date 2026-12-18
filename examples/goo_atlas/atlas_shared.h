@@ -51,6 +51,8 @@ struct PathCurve { float2 a, b, c; };
 #if !defined(PETAFAB_WEBGPU) && !defined(PETAFAB_WEBGL)
 struct PathBand { PathCurve* curves; uint32 count, padding; };
 
+struct QuadPlacement { uint32 slot; float x, y; };
+
 struct AtlasRoot
 {
     Quad* quads;
@@ -58,10 +60,12 @@ struct AtlasRoot
     float edge_delta;
     uint32 first_sibling;
     PathBand* paths;
+    QuadPlacement* placements;
+    float2 translation;
 };
 
 #if !defined(__SLANG__)
 static_assert(sizeof(PathCurve) == 24 && sizeof(PathBand) == 16);
-static_assert(sizeof(AtlasRoot) == 32);
+static_assert(sizeof(AtlasRoot) == 48 && sizeof(QuadPlacement) == 12);
 #endif
 #endif

@@ -1,4 +1,5 @@
 #include "atlas_shared.h"
+#include "shrine/resident.hpp"
 #include "shrine/text.h"
 #include "shrine/curve_path.hpp"
 #include "shrine/panel.hpp"
@@ -47,7 +48,7 @@ namespace goo_scene {
 
 namespace {
     constexpr float width = 900, height = 500;
-    constexpr uint32 demo_slots = 2, scene_slots = 4;
+    constexpr uint32 demo_slots = 2, scene_slots = ResidentQuads::pages;
     constexpr uint32 upload_bytes_per_slot = 1024 * 1024;
     constexpr int cell = 16, max_pages = 25; // HUD + 24 four-cell pages cover printable ASCII.
     constexpr int quad_limit = 1024;
@@ -256,6 +257,7 @@ namespace {
         TimelineSemaphore* timeline = nullptr;
         CommandPool* pools[scene_slots]{};
         GpuCpuRange<byte> slots[scene_slots]{};
+        ResidentQuads resident{};
 
         bool open(FT_Face face, bool scene)
         {
@@ -263,12 +265,12 @@ namespace {
             const char* renderer = SDL_getenv("PETAFAB_TEXT_RENDERER");
             const bool text_paths = !renderer || SDL_strcmp(renderer, "bitmap");
             const bool outlines = scene && (text_paths || SDL_getenv("PETAFAB_GALLERY"));
-            heap = create_gpu_heap(device, count * upload_bytes_per_slot + (outlines ? PathStore::storage : 0));
+            heap = create_gpu_heap(device, count * upload_bytes_per_slot + (scene ? ResidentQuads::bytes : 0) + (outlines ? PathStore::storage : 0));
             if (!heap.owner) return false;
             textures = create_texture_heap(device, (scene ? 32 : 16) * 1024 * 1024);
             if (!textures.owner) return false;
             const int capacity = max_pages + (scene ? max_scene_images : 0);
-            descriptors = create_texture_descriptor_heap(device, capacity + (scene ? scene_slots * 2 : 0));
+            descriptors = create_texture_descriptor_heap(device, capacity + (scene ? scene_slots * 2 + 1 : 0));
             if (!descriptors) return false;
             timeline = create_timeline_semaphore(device);
             if (!timeline) return false;
@@ -282,6 +284,7 @@ namespace {
                 if (!pools[i]) return false;
                 slots[i] = memory.allocate(upload_bytes_per_slot);
             }
+            if (scene) resident.init(memory);
             if (outlines) atlas->paths.init(memory, text_paths);
             return true;
         }

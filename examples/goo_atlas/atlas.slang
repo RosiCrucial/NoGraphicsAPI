@@ -71,9 +71,18 @@ Quad displayedQuad(uint id) {
 Vertex vertexMain(AtlasInstance v) {
     Quad q = instanceQuad(v.bounds, v.uvRect, v.fill, v.stroke, v.shape, v.material);
     float2 corner = v.corner;
+    float2 translation = float2(0,0);
 #else
 Vertex vertexMain(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
     static const float2 corners[6] = {float2(0,0),float2(1,0),float2(1,1),float2(0,0),float2(1,1),float2(0,1)};
+    float2 translation = float2(0,0);
+#ifndef PETAFAB_WEBGPU
+    if (root.placements != nullptr) {
+        QuadPlacement p = root.placements[id];
+        id = p.slot;
+        translation = float2(p.x,p.y) + root.translation;
+    }
+#endif
     Quad q = displayedQuad(id);
     float2 corner = corners[vertex];
 #endif
@@ -83,7 +92,7 @@ Vertex vertexMain(uint vertex : SV_VertexID, uint id : SV_InstanceID) {
     if (tag == atlasGradientGlyph || tag == atlasGradientPath) pad = 0;
     Vertex o;
     o.pixel = lerp(q.bounds.xy-pad, q.bounds.zw+pad, corner);
-    o.position = float4(o.pixel * root.to_clip - 1, 0, 1);
+    o.position = float4((o.pixel + translation) * root.to_clip - 1, 0, 1);
 #if defined(PETAFAB_WEBGPU) || defined(PETAFAB_WEBGL)
     o.position.y = -o.position.y;
 #endif

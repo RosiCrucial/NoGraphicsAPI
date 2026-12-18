@@ -253,7 +253,8 @@ namespace goo_display {
         {
             return int(fminf(bands - 1, fmaxf(0, y * scale)));
         }
-        Command* add(int source, Op op, Box box, Box clip, float shadow, bool target, bool arc, float start, float end, float border)
+        Command* add(int source, Op op, Box box, Box clip, float shadow, bool target, bool arc, float start, float end, float border,
+                     bool overscan = false)
         {
             if (count >= capacity || !(box.w > 0 && box.h > 0))
                 return nullptr;
@@ -262,9 +263,9 @@ namespace goo_display {
                 return nullptr;
             const float pad = 3 * shadow;
             const Box visible = clip.intersect({ box.x - pad, box.y - pad, box.w + 2 * pad, box.h + 2 * pad });
-            if (visible.w <= 0 || visible.h <= 0)
-                return nullptr;
-            if (target)
+            const bool shown = visible.w > 0 && visible.h > 0;
+            if (!shown && !overscan) return nullptr;
+            if (target && shown)
             {
                 const int last = band(visible.y + visible.h);
                 const int first = band(visible.y);

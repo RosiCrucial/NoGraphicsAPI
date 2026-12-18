@@ -422,6 +422,11 @@ namespace goo_scene {
         Uint32 driver_wake = 0;
         Uint32 surface_wake = 0;
         Uint64 revision = 0;
+        // One Foil-declared drawing may retain the current display across a
+        // scroll. All other replies (including range refills) change its epoch.
+        int drawing = -1;
+        Uint64 drawing_epoch = 0;
+        bool in_drawing(const Item& i) const { return drawing >= 0 && i.pane == panes[drawing].id; }
         void (*workspace_close)(void*) = nullptr;
 
         ~View()
@@ -667,6 +672,12 @@ namespace goo_scene {
                 observes_editor |= item.editing_model;
             }
             if (modal && !was_modal) modal_origin = focus;
+            const int group = body.value("drawingPane", -1);
+            if (group < -1 || group >= int(next_panes.size())) return false;
+            if (group < 0 || group != drawing || !body.value("translated", false) || msg["type"] != "scroll" ||
+                next_panes[group].id != panes[group].id)
+                ++drawing_epoch;
+            drawing = group;
             panes = std::move(next_panes);
             items = std::move(decoded);
             compile_display();
@@ -988,7 +999,8 @@ namespace goo_scene {
                 const int op = i.paint_op >= 0 ? i.paint_op : int(foil_input::displayOp(i.kind == "image", i.style == "component-check-mark" && i.kind == "group",
                     key && i.style == "prepared-choice", key && i.style == "base", i.maximum > 0, i.editable() && !i.otp_cells));
                 goo_display::Command* c = display.add(index, goo_display::Op(op), {i.x,i.y,i.w,i.h}, i.clip.value_or(display.viewport),
-                                      i.shadow_sigma, target, i.kind == "arc", i.arc_start, i.arc_end, i.border);
+                                      i.shadow_sigma, target, i.kind == "arc", i.arc_start, i.arc_end, i.border,
+                                      in_drawing(i));
                 if (!c) continue;
                 const unsigned brush = i.paint_brush >= 0 ? unsigned(i.paint_brush)
                     : unsigned(foil_input::brush(i.shadow_sigma > 0, i.kind == "band", i.kind == "arc", i.end_fill >= 0));
