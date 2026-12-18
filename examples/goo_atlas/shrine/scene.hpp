@@ -406,6 +406,7 @@ namespace goo_scene {
         std::optional<LocalSelection> preview;
         std::vector<Item> items;
         goo_display::List display;
+        unsigned model_count = 0;
         std::vector<ScrollPane> panes;
         // A virtualized editor keeps its input target, selection and local value while unmounted.
         // Only one control owns keyboard focus. Other draft values live in the pane's draft batch.
@@ -990,6 +991,7 @@ namespace goo_scene {
         void compile_display()
         {
             display.begin(width, height, int(items.size()));
+            model_count = 0;
             for (int index = 0; index < int(items.size()); ++index)
             {
                 const Item& i = items[index];
@@ -1002,6 +1004,7 @@ namespace goo_scene {
                                       i.shadow_sigma, target, i.kind == "arc", i.arc_start, i.arc_end, i.border,
                                       in_drawing(i));
                 if (!c) continue;
+                if (c->op == goo_display::Op::image && i.style == "model") ++model_count;
                 const unsigned brush = i.paint_brush >= 0 ? unsigned(i.paint_brush)
                     : unsigned(foil_input::brush(i.shadow_sigma > 0, i.kind == "band", i.kind == "arc", i.end_fill >= 0));
                 c->background(i.fill, i.stroke, i.focus_stroke, i.enabled ? i.pressed_fill : -1, i.end_fill, i.fill_opacity,

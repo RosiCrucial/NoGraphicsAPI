@@ -57,8 +57,7 @@ struct AtlasRoot
 {
     Quad* quads;
     float2 to_clip;
-    float edge_delta;
-    uint32 first_sibling;
+    float2 reserved; // Preserve the live material shader ABI.
     PathBand* paths;
     QuadPlacement* placements;
     float2 translation;

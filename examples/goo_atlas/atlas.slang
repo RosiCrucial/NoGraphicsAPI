@@ -2,8 +2,7 @@
 #if defined(PETAFAB_WEBGPU) || defined(PETAFAB_WEBGL)
 struct AtlasUniforms {
     float2 to_clip;
-    float edge_delta;
-    uint first_sibling;
+    float2 reserved;
 };
 [[vk::binding(0,0)]] ConstantBuffer<AtlasUniforms> root;
 #ifndef PETAFAB_WEBGL
@@ -60,8 +59,6 @@ Quad displayedQuad(uint id) {
 #else
     Quad q = root.quads[id];
 #endif
-    if (id == 0) q.bounds.w += root.edge_delta;
-    if (id >= root.first_sibling) q.bounds.yw += root.edge_delta;
     return q;
 }
 #endif

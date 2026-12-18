@@ -269,104 +269,32 @@ struct SceneFonts
 struct ShapedLines {};
 #endif
 
-
-// The embedded column uses the same editor, hit testing and pinned transition
-// as --gui. Its coordinates are local to the rectangle supplied by the host.
-struct EmbeddedColumn
-{
-    GuiView editor;
-    bool visible = false, active = false;
-    uint64 glyph_generation = 0;
-    goo_scene::Rect hit_area{};
-
-    bool input(SDL_Event event, bool& consumed)
-    {
-        consumed = false;
-        if (!visible) return true;
-        const SDL_Rect& pane = editor.pane;
-        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP)
-        {
-            event.button.x -= float(pane.x);
-            event.button.y -= float(pane.y);
-            if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
-                active = hit_area.contains(event.button.x + float(pane.x), event.button.y + float(pane.y));
-            consumed = active || editor.dragging;
-        }
-        else if (event.type == SDL_EVENT_MOUSE_MOTION)
-        {
-            consumed = editor.dragging;
-            event.motion.x -= float(pane.x);
-            event.motion.y -= float(pane.y);
-        }
-        else if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_TEXT_INPUT ||
-                 event.type == SDL_EVENT_TEXT_EDITING)
-        {
-            consumed = active;
-            if (active && event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE &&
-                editor.preedit.empty())
-            {
-                active = false;
-                return true;
-            }
-        }
-        else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
-            editor.dragging = false;
-        if (!consumed) return true;
-        bool quit = false;
-        return editor.handle(event, quit);
-    }
-
-    bool draw(const goo_scene::Item& item, SDL_Window* window, SceneFonts& fonts,
-              Atlas& atlas, Recording& frame, GuiQuads& list)
-    {
-        if (editor.column.fd < 0 && !editor.init()) return false;
-        visible = true;
-        editor.pane = {int(item.x), int(item.y), int(item.w), int(item.h)};
-        if (!editor.layout(window)) return false;
-        hit_area = {item.x, item.y, item.w, item.h};
-        if (item.clip) hit_area = hit_area.intersect(*item.clip);
-        if (glyph_generation != fonts.atlas_generation)
-        {
-            atlas.text_pixels = 26; // Same glyph resolution as the standalone column.
-            FT_Face face = fonts.face("goo-Mono400");
-            if (!face) return false;
-            for (int c = 32; c < 127; ++c)
-            {
-                const Glyph* glyph = fonts.get(atlas, frame, face, atlas.text_pixels, uint32(c));
-                if (!glyph) return false;
-                atlas.text[c] = *glyph;
-            }
-            glyph_generation = fonts.atlas_generation;
-        }
-        const size_t first = list.items.size();
-        paint_column(list, editor, atlas);
-        for (size_t i = first; i < list.items.size(); ++i)
-        {
-            Quad& q = list.items[i];
-            q.bounds.x += item.x; q.bounds.z += item.x;
-            q.bounds.y += item.y; q.bounds.w += item.y;
-        }
-        return true;
-    }
-};
-
-// Local, immutable image resources. The upload has its own heap because a document
-// illustration can exceed a frame's staging slot. Both heaps outlive in-flight draws.
-static int image_page(Atlas& atlas, Recording& frame, const std::string& key, bool material = false)
+// Window-local staging can accommodate document illustrations larger than
+// one frame slot. Only the sampled texture stays resident.
+static int image_page(Atlas& atlas, Recording& frame, uint64 submission, const std::string& key, bool material = false)
 {
     const char* directory = SDL_getenv(material ? "PETAFAB_MATERIAL_DIR" : "PETAFAB_IMAGE_DIR");
     if (key.empty() || key.size() > 64 ||
         key.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != key.npos)
         return -1;
-    for (int i = 0; i < atlas.image_count; ++i)
-        if (material == atlas.images[i].material && key == atlas.images[i].key)
-            return atlas.images[i].texture.texture ? max_pages + i : -1;
-    if (atlas.image_count >= max_scene_images) return -1;
-
-    const int index = atlas.image_count++;
-    auto& image = atlas.images[index];
-    image.material = material;
-    SDL_strlcpy(image.key, key.c_str(), sizeof(image.key));
+    SceneImages& images = atlas.images;
+    uint32 index = images.count;
+    for (uint32 i = 0; i < images.count; ++i)
+    {
+        SceneImages::Image& image = images.slots[i];
+        if (!image.slab)
+        {
+            if (index == images.count) index = i;
+            continue;
+        }
+        if (material == image.material && key == image.key)
+        {
+            image.last = images.recording;
+            return SceneImages::first + i;
+        }
+    }
+    // Slug's packed material descriptor occupies eleven bits.
+    if (material && SceneImages::first + index >= 2048) return -1;
     auto open_image = [&](const std::string& root) {
         return SDL_IOFromFile((root + "/" + key + ".rgba").c_str(), "rb");
     };
@@ -388,31 +316,43 @@ static int image_page(Atlas& atlas, Recording& frame, const std::string& key, bo
         return -1;
     }
     const uint32 bytes = w * h * 4;
-    image.staging = create_gpu_heap(atlas.device, bytes);
-    const bool loaded = image.staging.owner && SDL_ReadIO(file, image.staging.range.cpu, bytes) == bytes;
+    ResidentBuffers::Slice staging = images.uploads.allocate(atlas.device, bytes);
+    const bool loaded = staging.owner && SDL_ReadIO(file, staging.allocation.range.cpu, bytes) == bytes;
     SDL_CloseIO(file);
-    if (!loaded) return -1;
-    image.texture = atlas.allocator.allocate({ .extent = { .x = w, .y = h, .z = 1 },
-        .format = material || canvas_format == Format::bgra8_unorm ? Format::rgba8_unorm : Format::rgba8_srgb, .usage = TextureUsage::sampled | TextureUsage::transfer_destination });
-    if (!image.texture.texture) return -1;
-    initialize_texture(frame.commands, image.texture.texture);
-    copy_memory_to_texture(frame.commands, gpu_range(image.staging), image.texture.texture,
-        { .extent = { .x = w, .y = h, .z = 1 } });
+    if (!loaded)
+    {
+        images.uploads.release(staging);
+        return -1;
+    }
+    SceneImages::Image* image = images.allocate(atlas.device, atlas.descriptors, index,
+        {.extent = { .x = w, .y = h, .z = 1 }, .format = material || canvas_format == Format::bgra8_unorm ? Format::rgba8_unorm : Format::rgba8_srgb,
+         .usage = TextureUsage::sampled | TextureUsage::transfer_destination});
+    if (!image)
+    {
+        images.uploads.release(staging);
+        return -1;
+    }
+    image->material = material;
+    SDL_strlcpy(image->key, key.c_str(), sizeof(image->key));
+    image->staging = staging;
+    image->uploaded = submission;
+    initialize_texture(frame.commands, image->placed.texture);
+    copy_memory_to_texture(frame.commands, gpu_range(staging.allocation.range), image->placed.texture, { .extent = { .x = w, .y = h, .z = 1 } });
     barrier(frame.commands, Stage::transfer, Access::transfer_write, Stage::fragment, Access::shader_read);
-    write_texture_descriptor(atlas.descriptors, max_pages + index, image.texture.texture, TextureDescriptorType::sampled);
-    if (material && SDL_getenv("PETAFAB_PATH_TRACE")) SDL_Log("Surface %s uploaded: %u bytes", key.c_str(), bytes);
-    return max_pages + index;
+    write_texture_descriptor(atlas.descriptors, SceneImages::first + index, image->placed.texture, TextureDescriptorType::sampled);
+    if (SDL_getenv("PETAFAB_PATH_TRACE")) SDL_Log("%s %s uploaded: %u bytes", material ? "Surface" : "Image", key.c_str(), bytes);
+    return SceneImages::first + index;
 }
 
 #include "scene_model.hpp"
 struct ScenePainter
 {
     SceneBanks& banks;
+    ModelUses& uses;
     TimelinePoint next_use;
     goo_scene::View& scene;
     SceneFonts& fonts;
     ShapedLines& shaped_lines;
-    EmbeddedColumn& column;
     Atlas& atlas;
     Recording& frame;
     SDL_Window* window;
@@ -429,13 +369,14 @@ struct ScenePainter
         bool snapshot = false;
         bool moving = false;
         float2 shift{};
+        const goo_scene::MeshView* source = nullptr;
     };
     std::vector<Run> runs;
     Uint64 sample_ns = SDL_GetTicksNS();
     bool local_animation = false;
     // Static mesh data, variable camera. Once rasterized it is an ordinary
     // image in the same clipped primitive stream as the surrounding text.
-    static constexpr uint32 model_page = max_pages + max_scene_images + 2 * scene_slots;
+    static constexpr uint32 model_page = SceneImages::first - 1;
     Run viewport{};
     size_t drawn = 0;
     uint32 transforms = 0, rasterized = 0;
@@ -997,16 +938,18 @@ struct ScenePainter
             }
             const goo_display::Box& clip = cmd.clip;
             const goo_display::Box& visible = cmd.visible;
-            const auto rect = scissor(i.kind == "wrapping-fields" || i.multiline() ? visible : clip);
+            const auto rect = scissor(i.multiline() ? visible : clip);
             if (!rect.width || !rect.height) continue;
             const bool moving = scene.in_drawing(i);
             bool sampled = false;
             if (cmd.op == Op::image && i.style == "model")
             {
                 const goo_scene::MeshView* source = scene.mesh ? scene.mesh(scene.workspace, i.id.c_str()) : nullptr;
-                const ModelGeometry* mesh = banks.resolve(atlas.device, i.value.c_str(), next_use, source);
+                const ModelGeometry* mesh = banks.resolve(atlas.device, uses, i.value.c_str(), next_use, source);
                 if (source && !mesh) return false;
-                if (mesh && moving && !source && !viewport.model)
+                // All passes recorded against the shared depth target must agree
+                // on its extent until submission. Mixed scenes draw directly.
+                if (mesh && moving && !source && scene.model_count == 1)
                 {
                     viewport = {rect, 0, 0, &i, mesh, image_rotation(i)};
                     sampled = true;
@@ -1015,13 +958,12 @@ struct ScenePainter
                 {
                     const Scissor bounds = scissor(visible);
                     if (bounds.width && bounds.height)
-                        runs.push_back({bounds, 0, 0, &i, mesh, image_rotation(i)});
+                        runs.push_back({.clip=bounds, .first=0, .count=0, .model=&i, .geometry=mesh, .turns=image_rotation(i), .source=source});
                     continue;
                 }
             }
             const auto first = list.items.size();
             bool focus = !scene.focus.empty() && i.id == scene.focus;
-            if (i.kind == "wrapping-fields" && !column.draw(i, window, fonts, atlas, frame, list)) return false;
             const bool paints_focus = i.focus_for.empty() ? focus : i.focus_for == scene.focus;
             goo_display::Tile tile = cmd.resolve(paints_focus && scene.keyboard_focus_ring, !scene.pressed.empty() && i.id == scene.pressed);
             const double elapsed = i.effect.period > 0 ? double(sample_ns - scene.motion_epoch_ns) / SDL_NS_PER_MS : 0;
@@ -1047,7 +989,7 @@ struct ScenePainter
             }
             if (cmd.op == Op::image)
             {
-                const int page = sampled ? int(model_page) : image_page(atlas, frame, i.value);
+                const int page = sampled ? int(model_page) : image_page(atlas, frame, next_use.value, i.value);
                 if (page >= 0)
                 {
                     float4 rotation{};
@@ -1144,7 +1086,7 @@ struct ScenePainter
                 }
             }
             if (!i.surface_map.empty()) {
-                const int page = i.surface_map == "prism" ? 0 : image_page(atlas, frame, i.surface_map, true);
+                const int page = i.surface_map == "prism" ? 0 : image_page(atlas, frame, next_use.value, i.surface_map, true);
                 if (page >= 0) {
                     float angle = i.light_angle * .01745329252f;
                     if (i.light_period_ms > 0) {
@@ -1364,6 +1306,7 @@ struct SceneWindow
     Swapchain* chain;
     WindowFrames frames;
     SceneModels models;
+    ModelUses uses;
     Backdrop backdrops[scene_slots][2]{};
     Backdrop surface;
     struct Projection
@@ -1418,7 +1361,6 @@ struct SceneWindow
     bool sent_component_fonts = false;
     goo_scene::MotionPreference motion_pref;
     Uint64 next_motion_ns = 0, next_tick = 0, selection_sample = 0;
-    EmbeddedColumn column;
     bool dirty = true, closed = false;
 
     bool open(FT_Face face, const char* route, void* application)
@@ -1557,9 +1499,6 @@ struct SceneWindow
             previous_changes = perf->local_changes;
             slider_start = SDL_GetTicksNS();
         }
-        bool consumed = false;
-        if (!column.input(event, consumed)) return false;
-        if (consumed) { dirty = true; return true; }
         // Hover and absolute drag previews need the latest point. Never cross
         // a button, wheel, other device or a drag's autoscroll boundary.
         const bool hovering = event.type == SDL_EVENT_MOUSE_MOTION && !event.motion.state && view.pressed.empty();
@@ -1642,9 +1581,9 @@ struct SceneWindow
         // allocation or its descriptor additionally requires CPU retirement.
         if (resize && surface.view && submitted) wait_timeline({frames.timeline, submitted});
         if (!surface.prepare(paint.atlas, cmd, size, ScenePainter::model_page) ||
-            !models.prepare(device, cmd, size, {frames.timeline, submitted}, *layer.geometry)) return false;
+            !models.prepare(device, cmd, size, {frames.timeline, submitted}, layer.source)) return false;
         barrier(cmd, Stage::fragment, Access::shader_read, Stage::color_output, Access::color_write);
-        if (!models.draw_model(cmd, data, surface.view, *layer.geometry, i, {0,0,float(size.x),float(size.y)},
+        if (!models.draw_model(cmd, data, surface.view, *layer.geometry, layer.source, i, {0,0,float(size.x),float(size.y)},
                                {0,0,size.x,size.y}, layer.turns, true)) return false;
         barrier(cmd, Stage::color_output, Access::color_write, Stage::fragment, Access::shader_read);
         projection = {{}, layer.turns, i.model_pitch, i.model_scale, i.model_film, i.ink};
@@ -1664,6 +1603,8 @@ struct SceneWindow
         paint.replay = reusable && drawing.runs.size && drawing.epoch == view.drawing_epoch &&
             drawing.revision != view.revision && drawing.generation == fonts.atlas_generation &&
             drawing.extent.x == target.extent.x && drawing.extent.y == target.extent.y;
+        atlas.images.collect(atlas.images.pending ? timeline_completed_value(frames.timeline) : 0, !paint.replay);
+        if (!paint.replay) uses.clear();
         if (!paint.replay && !paint.paint())
         {
             if (!fonts.full) return false;
@@ -1686,7 +1627,7 @@ struct SceneWindow
         if (recording.bytes)
             barrier(cmd, Stage::transfer, Access::transfer_write, Stage::fragment, Access::shader_read);
         const uint32 slot = uint32(submitted % scene_slots);
-        const uint32 index = max_pages + max_scene_images + 2 * slot;
+        const uint32 index = max_pages + 2 * slot;
         Backdrop* scratch = backdrops[slot];
         uint32 count = 0;
         for (const ScenePainter::Run& run : paint.runs)
@@ -1713,7 +1654,9 @@ struct SceneWindow
         begin_render_pass(cmd, { .colors = { { .render_view = output, .load = LoadOp::clear, .clear = { bg.x, bg.y, bg.z, 1 } } } });
         bind_pso(cmd, pso);
         Span<ScenePainter::Run> commands = paint.replay ? drawing.runs : Span<ScenePainter::Run>(paint.runs);
-        bool retain = reusable && !paint.local_animation && !column.visible && !count && !view.caret_wake_ms;
+        // A fully clipped direct mesh has no run yet but can scroll into view.
+        const bool retain = reusable && !paint.local_animation && !count && !view.caret_wake_ms &&
+                            (!view.model_count || paint.viewport.model);
         for (size_t j = 0; j < commands.size; ++j)
         {
             ScenePainter::Run& run = commands.data[j];
@@ -1725,7 +1668,7 @@ struct SceneWindow
                 output = --count ? scratch[source ^ 1].view : target.render_view;
                 auto copy = data.allocate_root<AtlasRoot>();
                 if (!copy.cpu) return false;
-                *copy.cpu = {.quads=copies.gpu + source, .to_clip={2.f/view.width,2.f/view.height}, .first_sibling=0xffffffffu};
+                *copy.cpu = {.quads=copies.gpu + source, .to_clip={2.f/view.width,2.f/view.height}};
                 begin_render_pass(cmd, {.colors={{.render_view=output, .load=LoadOp::clear}}});
                 bind_pso(cmd, pso);
                 set_scissor(cmd, {.width=target.extent.x, .height=target.extent.y});
@@ -1734,13 +1677,12 @@ struct SceneWindow
             }
             if (run.model)
             {
-                retain = false;
                 end_render_pass(cmd);
                 const goo_scene::Item& item = *run.model;
                 const float sx = float(target.extent.x) / view.width, sy = float(target.extent.y) / view.height;
                 const Viewport viewport{item.x*sx, item.y*sy, item.w*sx, item.h*sy};
-                if (!models.prepare(device, cmd, target.extent, {frames.timeline, submitted}, *run.geometry) ||
-                    !models.draw_model(cmd, data, output, *run.geometry, item, viewport, run.clip, run.turns)) return false;
+                if (!models.prepare(device, cmd, target.extent, {frames.timeline, submitted}, run.source) ||
+                    !models.draw_model(cmd, data, output, *run.geometry, run.source, item, viewport, run.clip, run.turns)) return false;
                 begin_render_pass(cmd, {.colors={{.render_view=output, .load=LoadOp::load}}});
                 bind_pso(cmd, pso);
                 continue;
@@ -1756,7 +1698,7 @@ struct SceneWindow
             }
             auto root = data.allocate_root<AtlasRoot>();
             if (!root.cpu) { end_render_pass(cmd); return false; }
-            *root.cpu = { .quads = resident.shapes.gpu, .to_clip = { 2.f / view.width, 2.f / view.height }, .first_sibling = 0xffffffffu,
+            *root.cpu = { .quads = resident.shapes.gpu, .to_clip = { 2.f / view.width, 2.f / view.height },
                           .paths = atlas.paths.bands.gpu, .placements = resident.placements.gpu + offset, .translation = shift };
             set_scissor(cmd, run.clip);
             draw(cmd, root.gpu, 6, uint32(run.count));
@@ -1841,12 +1783,11 @@ struct SceneWindow
         uint64 encode_start = perf ? SDL_GetTicksNS() : 0;
         BumpAllocator data(frames.slots[slot], get_device_caps(device).root_alignment);
         Recording recording{ cmd, data };
-        column.visible = false;
-        ++banks.frame;
-        ScenePainter paint{ banks, {.semaphore=timeline,.value=submitted+1}, view, fonts, shaped_lines, column, atlas, recording, win, {}, density,
+        ScenePainter paint{ banks, uses, {.semaphore=timeline,.value=submitted+1}, view, fonts, shaped_lines, atlas, recording, win, {}, density,
                             target.extent.x, target.extent.y, {} };
         const uint32 paths_before = atlas.paths.paths, curves_before = atlas.paths.used;
         const bool ok = encode(cmd, data, target, paint, pso, samplers);
+        banks.collect();
         if (!ok) fprintf(stderr, "Window %u paint failed: %d/%d pages, %zu glyphs, %zu quads, %u upload bytes.\n",
                          SDL_GetWindowID(win), atlas.count, max_pages, fonts.cached.size(), paint.list.items.size(), recording.bytes);
         // Even a failed paint must release its acquired image.
@@ -1892,8 +1833,7 @@ struct SceneWindow
             if (next_motion_ns <= paint.sample_ns)
                 next_motion_ns += ((paint.sample_ns-next_motion_ns)/period+1)*period;
         } else next_motion_ns = 0;
-        dirty = column.visible && column.editor.progress.active;
-        if (!column.visible) column.active = column.editor.dragging = false;
+        dirty = false;
         return true;
     }
 };
@@ -1932,6 +1872,7 @@ struct SceneApplication
         Observe observe = reinterpret_cast<Observe>(dlsym(module, "goo_application_memory_v2"));
         inspect = reinterpret_cast<decltype(inspect)>(dlsym(module, "goo_application_sample"));
         if (observe && inspect) inspect_wake = observe(shared, &banks, SceneBanks::inspect);
+        banks.managed = inspect_wake != 0;
         return true;
     }
 
@@ -2065,7 +2006,8 @@ bool run_scenes(SceneWindow** windows, PSO*& pso, SamplerDescriptorHeap* sampler
 #if defined(__linux__)
                 shader.drain();
 #endif
-                banks.detach(w->frames.timeline);
+                w->uses.clear();
+                banks.collect(w->frames.timeline);
                 close_scene(windows[i]);
             }
             else
@@ -2088,7 +2030,8 @@ bool scene_loop(Device* device, SDL_Window* win, LinuxWindow& native, FT_Face fa
     if (ok) ok = run_scenes(windows, pso, samplers, application, face, second);
     for (SceneWindow*& w : windows) if (w)
     {
-        application.banks.detach(w->frames.timeline);
+        w->uses.clear();
+        application.banks.collect(w->frames.timeline);
         close_scene(w);
     }
     return ok;

@@ -1,6 +1,7 @@
 #pragma once
 #include "../atlas_shared.h"
 #include <NoGraphicsAPIUtility/bump_allocator.hpp>
+#include <NoGraphicsAPIUtility/heap_allocator.hpp>
 #include <stdlib.h>
 #include <string.h>
 
@@ -125,5 +126,55 @@ struct ResidentQuads
             ++moved;
         }
         return delta;
+    }
+};
+
+// A device can support many more ranges than independently backed heaps.
+// Group ranges by lifetime. Mesh banks share one pool, each window owns
+// its transient uploads. The caller releases each range after its GPU use.
+struct ResidentBuffers
+{
+    struct Block
+    {
+        gpu::GpuHeap heap;
+        gpu::HeapAllocator allocator;
+        Block* next;
+        uint32 used;
+    };
+    struct Slice
+    {
+        Block* owner;
+        gpu::HeapAllocation<byte> allocation;
+    };
+    Block* blocks = nullptr;
+
+    Slice allocate(gpu::Device* device, uint64 bytes)
+    {
+        for (Block* block = blocks; block; block = block->next)
+        {
+            const gpu::HeapAllocation<byte> data = block->allocator.allocate(bytes);
+            if (!data.range.cpu) continue;
+            ++block->used;
+            return {block, data};
+        }
+        constexpr uint64 size = 8 * 1024 * 1024;
+        const gpu::GpuHeap heap = gpu::create_gpu_heap(device, bytes < size ? size : (bytes + 15) & ~uint64{15});
+        if (!heap.owner) return {};
+        blocks = new Block{heap, {heap.range, 1024}, blocks, 1};
+        return {blocks, blocks->allocator.allocate(bytes)};
+    }
+
+    void release(Slice& slice)
+    {
+        Block* block = slice.owner;
+        if (!block) return;
+        block->allocator.free(slice.allocation);
+        slice = {};
+        if (--block->used) return;
+        Block** link = &blocks;
+        while (*link != block) link = &(*link)->next;
+        *link = block->next;
+        gpu::destroy_gpu_heap(block->heap);
+        delete block;
     }
 };

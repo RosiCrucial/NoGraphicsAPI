@@ -4,20 +4,23 @@
 // PFM1: little-endian vertex/index counts, float4 positions, float4 normals, uint32 indices.
 struct ModelGeometry
 {
-    GpuHeap heap{};
+    ResidentBuffers& memory;
+    ResidentBuffers::Slice storage{};
     GpuCpuRange<float4> vertices{};
     GpuCpuRange<uint32> indices{};
     char key[65]{};
     TimelinePoint reader{};
-    uint64 last = 0, instance = 0, revision = 0;
-    const goo_scene::MeshView* source = nullptr;
+    uint64 instance = 0, revision = 0;
+    uint32 viewers = 0;
+    ModelGeometry* next = nullptr;
+
+    ~ModelGeometry() { memory.release(storage); }
 
     bool refresh(Device* device, const goo_scene::MeshView& view)
     {
         if (!view.points || !view.indices || !view.vertices || !view.count || view.count % 3 ||
             !view.root || view.root_bytes < sizeof(float4*) || !view.shaders || !view.instance) return false;
         if (instance == view.instance && view.revision < revision) return false;
-        source = &view;
         const petafab::Upload upload = view.update(instance, revision);
         if (upload == petafab::Upload::none) return true;
         if (reader.semaphore) wait_timeline(reader);
@@ -26,10 +29,9 @@ struct ModelGeometry
         if (instance != view.instance)
         {
             for (uint32 i = 0; i < view.count; ++i) if (view.indices[i] >= view.vertices) return false;
-            if (heap.owner) destroy_gpu_heap(heap);
-            heap = create_gpu_heap(device, vb + ib + 64);
-            if (!heap.owner) return false;
-            BumpAllocator bank(heap.range);
+            storage = memory.allocate(device, vb + ib + 64);
+            if (!storage.owner) return false;
+            BumpAllocator bank(storage.allocation.range);
             vertices = bank.allocate<float4>(view.vertices);
             indices = bank.allocate<uint32>(view.count);
             if (!vertices.cpu || !indices.cpu) return false;
@@ -71,11 +73,11 @@ struct ModelGeometry
                 if (faces[i] >= raw[1]) { valid = false; break; }
             if (valid)
             {
-                heap = create_gpu_heap(device, bytes + 64);
-                if (!heap.owner) valid = false;
+                storage = memory.allocate(device, bytes + 64);
+                if (!storage.owner) valid = false;
                 else
                 {
-                    BumpAllocator bank(heap.range);
+                    BumpAllocator bank(storage.allocation.range);
                     vertices = bank.allocate<float4>(2 * raw[1]);
                     indices = bank.allocate<uint32>(raw[2]);
                     memcpy(vertices.cpu, raw + 3, vertices.size);
@@ -90,79 +92,117 @@ struct ModelGeometry
     }
 };
 
+// A sleeping view holds the banks in its last drawing. A replay keeps those
+// references, while a fresh recording releases them before resolving the new set.
+struct ModelUses
+{
+    ModelGeometry** data = nullptr;
+    uint32 count = 0, capacity = 0;
+
+    void retain(ModelGeometry* mesh)
+    {
+        if (count == capacity)
+        {
+            capacity = capacity ? capacity * 2 : 4;
+            data = static_cast<ModelGeometry**>(realloc(data, capacity * sizeof(ModelGeometry*)));
+        }
+        data[count++] = mesh;
+        ++mesh->viewers;
+    }
+
+    void clear()
+    {
+        while (count) --data[--count]->viewers;
+    }
+
+    ~ModelUses() { clear(); free(data); }
+};
+
 // All windows submit to the same general queue. The last reader's
 // completion covers earlier submissions, including those from other windows.
 struct SceneBanks
 {
-    ModelGeometry assets[4]{};
-    uint64 frame = 0;
+    ModelGeometry* assets = nullptr;
+    ResidentBuffers memory;
+    // An attached Shrine memory probe owns eviction of live actor banks.
+    bool managed = false;
     const char* directory = SDL_getenv("PETAFAB_MODEL_DIR");
+
+    static void remove(ModelGeometry** link)
+    {
+        ModelGeometry* mesh = *link;
+        *link = mesh->next;
+        delete mesh;
+    }
 
     static petafab::MeshResidency inspect(void* context, uint64_t instance, uint64_t evict_revision)
     {
-        for (ModelGeometry& a : static_cast<SceneBanks*>(context)->assets)
+        for (ModelGeometry** link = &static_cast<SceneBanks*>(context)->assets; *link; link = &(*link)->next)
         {
-            if (!instance || a.instance != instance || !a.heap.owner) continue;
-            const petafab::MeshResidency bank{.bytes = a.heap.range.size, .revision = a.revision,
+            ModelGeometry& a = **link;
+            if (!instance || a.instance != instance || !a.storage.owner) continue;
+            const petafab::MeshResidency bank{.bytes = a.storage.allocation.range.size, .revision = a.revision,
                 .pending = a.reader.semaphore && timeline_completed_value(a.reader.semaphore) < a.reader.value};
             if (!evict_revision) return bank;
-            if (bank.pending || a.revision != evict_revision) return {};
-            destroy_gpu_heap(a.heap);
-            a = {};
+            if (a.viewers || bank.pending || a.revision != evict_revision) return {};
+            remove(link);
             return bank;
         }
         return {};
     }
 
-    void detach(TimelineSemaphore* timeline)
+    void collect(TimelineSemaphore* closing = nullptr)
     {
-        for (ModelGeometry& a : assets)
+        for (ModelGeometry** link = &assets; *link;)
         {
-            if (a.reader.semaphore != timeline) continue;
-            wait_timeline(a.reader);
-            a.reader = {};
-            a.source = nullptr;
+            ModelGeometry& a = **link;
+            if (closing && a.reader.semaphore == closing)
+            {
+                wait_timeline(a.reader);
+                a.reader = {};
+            }
+            if (a.viewers || (a.instance && managed) || (a.reader.semaphore && timeline_completed_value(a.reader.semaphore) < a.reader.value))
+                link = &a.next;
+            else remove(link);
         }
     }
 
     ~SceneBanks()
     {
-        for (ModelGeometry& a : assets)
+        while (assets)
         {
-            if (a.reader.semaphore) wait_timeline(a.reader);
-            if (a.heap.owner) destroy_gpu_heap(a.heap);
+            if (assets->reader.semaphore) wait_timeline(assets->reader);
+            remove(&assets);
         }
     }
 
-    ModelGeometry* resolve(Device* device, const char* name, TimelinePoint next, const goo_scene::MeshView* source)
+    ModelGeometry* resolve(Device* device, ModelUses& uses, const char* name, TimelinePoint next, const goo_scene::MeshView* source)
     {
         if ((!directory && !source) || !name[0] || strlen(name) > 64 || name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")])
             return nullptr;
-        ModelGeometry* slot = nullptr;
-        for (ModelGeometry& a : assets)
+        ModelGeometry* mesh = assets;
+        for (; mesh; mesh = mesh->next)
+            if (source ? mesh->instance == source->instance && mesh->instance : !mesh->instance && !strcmp(mesh->key, name))
+                break;
+
+        if (!mesh)
         {
-            if (source ? a.instance == source->instance && a.instance : !a.instance && !strcmp(a.key, name))
+            mesh = new ModelGeometry{memory};
+            SDL_strlcpy(mesh->key, name, sizeof(mesh->key));
+            if (!(source ? mesh->refresh(device, *source) : mesh->load(device, directory, name)))
             {
-                if (a.last == frame && source && a.revision != source->revision) return nullptr;
-                if (source && !a.refresh(device, *source)) return nullptr;
-                a.reader = next;
-                a.last = frame;
-                return a.heap.owner ? &a : nullptr;
+                delete mesh;
+                return nullptr;
             }
-            if (!slot || a.last < slot->last) slot = &a;
+            mesh->next = assets;
+            assets = mesh;
         }
-        if (slot->last == frame) return nullptr;
-        if (slot->heap.owner)
-        {
-            if (slot->reader.semaphore) wait_timeline(slot->reader);
-            destroy_gpu_heap(slot->heap);
-            *slot = {};
-        }
-        SDL_strlcpy(slot->key, name, sizeof(slot->key));
-        if (!(source ? slot->refresh(device, *source) : slot->load(device, directory, name))) return nullptr;
-        slot->reader = next;
-        slot->last = frame;
-        return slot;
+        else if (mesh->reader.semaphore == next.semaphore && mesh->reader.value == next.value)
+            return source && mesh->revision != source->revision ? nullptr : mesh;
+        else if (source && !mesh->refresh(device, *source)) return nullptr;
+        uses.retain(mesh);
+        mesh->reader = next;
+        return mesh;
     }
 };
 
@@ -193,14 +233,14 @@ struct SceneModels
         if (live) destroy_pso(live);
     }
 
-    bool prepare(Device* device, CommandBuffer* cmd, uint32x2 size, TimelinePoint previous, const ModelGeometry& mesh)
+    bool prepare(Device* device, CommandBuffer* cmd, uint32x2 size, TimelinePoint previous, const goo_scene::MeshView* source)
     {
-        PSO*& shader = mesh.source ? live : pipeline;
+        PSO*& shader = source ? live : pipeline;
         if (!shader)
         {
             char path[4096];
-            const char* folder = mesh.source ? mesh.source->shaders : directory;
-            const char* name = mesh.source ? "indexed" : "model";
+            const char* folder = source ? source->shaders : directory;
+            const char* name = source ? "indexed" : "model";
             SDL_snprintf(path,sizeof(path),"%s/%s.vert", folder, name);
             const Span<byte> vs = read_shader(path);
             SDL_snprintf(path,sizeof(path),"%s/%s.frag", folder, name);
@@ -226,10 +266,9 @@ struct SceneModels
         return depth_view != nullptr;
     }
 
-    bool draw_model(CommandBuffer* cmd, BumpAllocator& data, RenderView* target, const ModelGeometry& geometry,
+    bool draw_model(CommandBuffer* cmd, BumpAllocator& data, RenderView* target, const ModelGeometry& geometry, const goo_scene::MeshView* source,
                     const goo_scene::Item& item, const Viewport& viewport, Scissor clip, float turns, bool isolated = false)
     {
-        const goo_scene::MeshView* source = geometry.source;
         GpuCpuRange<byte> root = data.allocate_root(source ? source->root_bytes : sizeof(ModelRoot));
         if (!root.cpu) return false;
         if (source)
